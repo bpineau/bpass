@@ -146,7 +146,7 @@ func checkAgeBinaryAttr(root, relPath string) error {
 	if val != "unset" {
 		attrFile := filepath.Join(root, ".gitattributes")
 		return fmt.Errorf(
-			"git text conversion is not disabled for .age files (attribute text=%s); this can silently corrupt encrypted secrets under core.autocrlf or text=auto\nFix: printf '\\n*.age binary\\n' >> %q && bpass git add -- .gitattributes && bpass git commit -m \"Mark .age files as binary\"\nIf core.autocrlf or text=auto was previously enabled, see README section \"Repairing converted .age files\"",
+			"git text conversion is not disabled for .age files (attribute text=%s); this can silently corrupt encrypted secrets under core.autocrlf or text=auto\nFix: printf '\\n*.age binary\\n' >> %q && bpass git add -- .gitattributes && bpass git commit -m \"Mark .age files as binary\"",
 			val, attrFile,
 		)
 	}

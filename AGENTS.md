@@ -1,0 +1,112 @@
+# AGENTS.md
+
+Guidelines for agents and contributors modifying `bpass`.
+
+## Priority Order and Constraints
+
+When trade-offs arise, follow this priority order:
+1. **Data integrity and recoverability**: never lose or silently corrupt a secret or identity file; every stored secret must remain decryptable as long as the user holds the identity file and passphrase.
+2. **Cryptographic and operational security**: fail closed; never leak plaintext, passphrases, or private keys.
+3. **Interoperability**: stay on-disk compatible with `gopass`, `passage`, and `age` v1.4.0.
+4. **Simplicity and auditability**: keep the codebase small, readable, and easy to verify.
+
+Hard constraints:
+- **Pure Go, minimal dependencies**: do not add dependencies beyond `filippo.io/age` v1.4.0 and its transitives (`filippo.io/hpke`, `golang.org/x/{crypto,sys,term}`).
+- **Public repository**: never commit personal hostnames, domains, IPs, private local paths, or infrastructure details anywhere in code, tests, docs, or commit messages.
+- **Plain ASCII punctuation**: use `-`, `'`, `"` in all repository files (no em-dashes, en-dashes, or curly quotes).
+- **Stable CLI and format**: preserve the 7-command surface (`init`, `ls`, `show`, `edit`, `rm`, `mv`, `git`) and raw-byte binary `.age` files unless explicitly asked to change them.
+
+## Codebase Map
+
+- `main.go`: CLI dispatch, `app` dependency-injection struct, startup `hardenProcess()`, leftover temp scan.
+- `commands.go`: all 7 subcommands (`cmdInit`, `cmdLs`, `cmdShow`, `cmdEdit`, `cmdRm`, `cmdMv`, `cmdGit`).
+- `crypto.go`: PQ-only identity generation/parsing, scrypt cap (`scryptMaxWorkFactor = 20`), `.age-recipients` parsing/matching, encrypt/decrypt, error scrubbing.
+- `paths.go`: store/identity path resolution, secret name validation, symlink/non-regular rejection (`readRegularNoFollow`), exact-case/NFC-NFD checks (`checkExactCase`), atomic writes (`writeFileAtomic`), empty-dir pruning.
+- `git.go`: `gitRun` (isolated env + `LC_ALL=C`), store-root check, in-progress/unmerged op check, `.gitattributes` guards, scoped `--literal-pathspecs` + `--only` commits, `gitPassthrough`.
+- `editor.go`: POSIX shell-word parsing, Vim/Neovim detection and hardening flags, signal/exit handling (`editorExitSignalGrace`).
+- `temp.go`, `temp_linux.go`, `temp_other.go`: fail-closed RAM temp dir (`/dev/shm` `tmpfs` on Linux; explicit `BPASS_TMPDIR` elsewhere), recursive zero-fill, leftover PID scanning, `hardenProcess()`.
+- `tty.go`: `/dev/tty` passphrase prompt with termios echo restoration on signals.
+
+## Subtle Pitfalls and Non-Negotiable Invariants
+
+### Cryptography and Identity Safety
+- **PQ hybrid only**: only accept `age.HybridIdentity` (`AGE-SECRET-KEY-PQ-1...`) and `age.HybridRecipient` (`age1pq1...`). Never silently accept classic X25519, SSH keys, or plugins.
+- **`.age-recipients` syntax**: root `.age-recipients` must contain bare `age1pq1...` lines (no inline `#` comments; `gopass` and `age -R` diverge on comments) and must match the exact set of local identity public keys. Refuse subdirectory `.age-recipients`.
+- **Error scrubbing and memory hygiene**: never include decrypted plaintext, passphrases, or raw identity/key bytes in error messages or logs; `clear(...)` sensitive byte slices after use. Keep `scryptWorkFactor = 19` for `init` and `scryptMaxWorkFactor = 20` on decrypt (so scrypt-18 identities from `gopass`/`age -p` work while DoS work factors are rejected).
+- **Round-trip decrypt check on `edit`**: in `cmdEdit`, after encrypting `newCT`, decrypt `newCT` with **each** local identity individually and verify `bytes.Equal(verified, edited)` BEFORE calling `writeFileAtomic`. Only clear `ids = nil` after this check succeeds; on any failure, route through `preserveErr` without touching the existing `.age` file.
+- **Never overwrite identity on `init`**: check existence before prompting and again before writing; tighten existing store directory permissions to `0o700` so `.git/` is never left world-readable.
+
+### Git Isolation, EOL Corruption, and Scoped Commits
+- **Strip interfering env vars**: `gitEnv()` must strip `AGEDEBUG`, repo-targeting vars (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`, `GIT_PREFIX`, `GIT_SUPER_PREFIX`, `GIT_QUARANTINE_PATH`), and global pathspec overrides (`GIT_ICASE_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_LITERAL_PATHSPECS`). Passing `GIT_ICASE_PATHSPECS=1` otherwise crashes every `git --literal-pathspecs` call.
+- **Force `LC_ALL=C` / `LANGUAGE=C` in `gitRun`**: localized Git breaks English stderr checks (such as `"not a git repository"` in `checkStoreGitRoot`). Keep user locale in `gitPassthrough`.
+- **Always scope commits**: pass `--literal-pathspecs` and `git commit --only -- <paths>` so unrelated staged files are never swept and glob characters in secret names are treated literally.
+- **Store root check**: use `git rev-parse --is-inside-work-tree --show-prefix` rather than comparing `EvalSymlinks` against `--show-toplevel` (which breaks on case-mismatched paths on macOS).
+- **In-progress Git operations**: detect `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge`, `rebase-apply`, and `git ls-files --unmerged` (catches `git stash pop` conflicts without `MERGE_HEAD`). Keep `bpass git` allowed during conflicts so the user can resolve them.
+- **`.gitattributes` EOL corruption trap**:
+  - Small binary `.age` files can lack NUL bytes and look like text to Git. Without `*.age binary` (`text=unset`), `core.autocrlf=input` corrupts blobs in `HEAD` while leaving the working copy intact and `git status` clean; `core.autocrlf=true` corrupts working copies on checkout while leaving `HEAD` intact.
+  - **Never recommend bare `git add --renormalize`** as a generic fix: on a checkout-damaged clone it commits damaged working copies over intact `HEAD` blobs.
+  - Always query `gitAttrText` with `-c core.attributesFile=/dev/null` so host-global attributes never mask a missing repo `.gitattributes`.
+  - In `ensureAgeBinaryGitAttributes`, never rely on `git check-attr` alone (`GIT_TEMPLATE_DIR` `info/attributes` or anchored `/*.age binary` rules can mask missing portable rules): check `.gitattributes` on disk (`hasPortableAgeAttrRule`) AND verify `gitAttrText` returns `"unset"` for both `"secret.age"` and `"sub/secret.age"`.
+  - Remember Git's index fallback: deleting `.gitattributes` from disk without `git rm` still allows `git check-attr` to read the indexed file.
+  - On `cmdRm`, clean `git status` is insufficient: also verify `gitBlobMatchesHEAD` (`git hash-object --no-filters` vs `HEAD:./<rel>`).
+
+### Paths, Symlinks, and Filesystem Aliasing
+- **No symlinks or special files**: validate every path component and open files via `readRegularNoFollow` (`O_NOFOLLOW|O_NONBLOCK` + `f.Stat()` on the open fd) to prevent TOCTOU and FIFO hangs. Skip non-regular entries in `cmdLs`.
+- **Case and Unicode NFC/NFD aliasing (macOS APFS)**: `os.Lstat` succeeds for wrong case (`EMAIL` vs `email`) and precomposed vs decomposed Unicode equivalents (NFC/NFD). `checkExactCase` must match `os.ReadDir` names verbatim, identify aliases via `strings.EqualFold` or `os.SameFile(fi, entryInfo)`, and always return an error if no exact match exists.
+- **Symlinked temp/system roots**: canonicalize paths with `EvalSymlinks` before walking parent directories (for example `/var` -> `/private/var` on macOS in `pruneEmptyDirs`).
+- **Secret name validation**: reject path traversal, leading `.` segments, control characters, `unicode.Bidi_Control`, and cross-platform/VCS reserved names.
+
+### Temp Files, Editors, and POSIX Signals
+- **Prepare editor before temp files**: call `prepareEditor` (including `vim --version` probing) BEFORE prompting for the passphrase or creating the temp file, so `Ctrl-C` before the editor opens never leaves plaintext behind.
+- **Full-lifetime signal handling in `cmdEdit`**: catch `SIGINT`, `SIGHUP`, `SIGTERM`, and `SIGQUIT` across the **entire** temp-file lifetime, including saving and committing after the editor exits (a second `SIGHUP` on terminal drop otherwise kills `bpass` mid-save).
+- **Single-CPU signal race**: under `GOMAXPROCS=1`, the editor can exit non-zero before Go delivers `SIGHUP`/`SIGTERM`/`SIGQUIT` to `bpass`. Keep the `editorExitSignalGrace` (250ms) wait in `preparedEditor.run`.
+- **Crash vs deliberate abort**: discard edits on normal non-zero exit (such as `:cq`), but preserve modified plaintext on signal crashes (`SIGKILL`/`SIGSEGV`) or save failures. Before claiming a file is preserved, verify with `os.Lstat` that the editor did not delete it; if deleted, clean up the empty temp dir.
+- **Post-editor re-verification**: an edit session can stay open for hours. After the editor exits, re-verify `resolveSecretPath`, `checkNoSubdirRecipients`, `.age-recipients` byte equality, `checkAgeBinaryAttr`, `gitInProgressOp`, and optimistic-concurrency ciphertext bytes.
+- **Passphrase TTY hygiene**: `readPassphraseTTY` must catch `SIGINT`, `SIGHUP`, `SIGTERM`, and `SIGQUIT` and always restore terminal echo (never dump a Go stack trace on `Ctrl-\` leaving echo disabled).
+- **Leftover scanning and cleanup**: `scanLeftoverTempDirs` must treat both `ESRCH` and `EPERM` from `kill(pid, 0)` as "owner process gone" (`EPERM` means the PID was reused by another UID). `secretTemp.remove()` must zero-fill recursively before `os.RemoveAll`, and cleanup failures must warn (`removeTempOrWarn`).
+- **OS hardening**: keep `hardenProcess()` setting `RLIMIT_CORE = 0` on Unix and `PR_SET_DUMPABLE = 0` on Linux (needed when `/proc/sys/kernel/core_pattern` pipes to `apport`/`systemd-coredump` and to block same-UID `ptrace`/`/proc/<pid>/mem`). Keep build tags clean for `darwin`, `linux`, `freebsd`, and `openbsd`.
+
+## Testing and Verification
+
+### Standard Verification Gate
+Run all of these before committing:
+
+```sh
+test -z "$(gofmt -l .)"
+go test -race -timeout 5m ./...
+go vet ./...
+GOOS=linux go vet ./...
+GOOS=freebsd go vet ./...
+GOOS=openbsd go vet ./...
+GOOS=linux GOARCH=amd64 go build -o /tmp/bpass-linux . && rm -f /tmp/bpass-linux
+staticcheck ./...
+govulncheck ./...
+go mod tidy -diff
+```
+
+Check plain ASCII punctuation across repo files (must output nothing):
+
+```sh
+LC_ALL=C grep -rn "[^ -~$(printf '\t')]" *.go README.md AGENTS.md LICENSE go.mod
+```
+
+### Subtle Testing Traps
+- **Silent interop skips**: `TestInteropAgeV140` and `TestInteropGopass` skip silently when `age` v1.4.x or `gopass` is not in `PATH`. Pass `BPASS_TEST_AGE_BIN` and `BPASS_TEST_GOPASS_BIN` whenever changing crypto, paths, `.age-recipients`, `.gitattributes`, or Git behavior, and explicitly report whether interop tests ran or were skipped.
+- **Host Git config leakage**: host `core.hooksPath`, `core.attributesFile`, `GIT_TEMPLATE_DIR`, or non-English `LC_ALL` can silently mask bugs or break tests.
+  - Pass `--template=` to `git clone` and set local `core.attributesFile /dev/null` / remove `.git/info/attributes` in negative attribute tests.
+  - Override local `core.hooksPath` in hook failure tests.
+  - Validate `.gitattributes` and `init` tests under a hostile environment where both `GIT_TEMPLATE_DIR/info/attributes` and `GIT_CONFIG_GLOBAL` (`core.attributesFile`) set `*.age binary`:
+    ```sh
+    d=$(mktemp -d)
+    printf '*.age binary\n' > "$d/gattr"
+    printf '[core]\n\tattributesFile = %s\n' "$d/gattr" > "$d/gcfg"
+    mkdir -p "$d/tmpl/info" && printf '*.age binary\n' > "$d/tmpl/info/attributes"
+    GIT_TEMPLATE_DIR="$d/tmpl" GIT_CONFIG_GLOBAL="$d/gcfg" go test -race -v -run 'TestGitAttributes|TestInitReuseAndRefuse|TestRmRefusesStaleAlteredBlobUntilRenormalized|TestCheckoutAutocrlfFixPreservesHead' ./...
+    rm -rf "$d"
+    ```
+- **Racy-git timestamps**: writing and committing a file within the same second triggers Git's racy-git re-hashing on later `git status` calls. Backdate mtime (`os.Chtimes` by `-5s`) when reproducing stale cached-stat blob mismatches.
+- **Single-CPU signal races**: after touching `editor.go` or `cmdEdit` signal handling, stress-test with `-test.cpu 1`:
+  ```sh
+  go test -race -test.cpu 1 -count=10 -run 'TestEditSurvivesSecondSIGHUPDuringSave|TestEditHandlesSIGQUIT|TestRunEditorSignals' ./...
+  ```
+- **Platform-specific coverage**: `/dev/shm` `tmpfs` checks (`temp_linux.go`) and `PR_SET_DUMPABLE = 0` only execute on Linux; case/NFC-NFD tests behave differently on case-sensitive Linux vs APFS macOS. Always state which OSes were actually executed.

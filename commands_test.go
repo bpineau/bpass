@@ -1541,13 +1541,12 @@ func TestRmRefusesStaleAlteredBlobUntilRenormalized(t *testing.T) {
 		t.Fatalf("working copy should still exist after rm refusal: %v", err)
 	}
 
-	// Running the exact README repair recipe repairs the commit-damaged blob; rm now succeeds.
-	repairScript := extractReadmeShellBlock(t, "### Repairing converted `.age` files")
-	repairCmd := exec.Command("sh", "-c", repairScript)
-	repairCmd.Dir = te.storeDir
-	repairCmd.Env = gitEnv()
-	if out, err := repairCmd.CombinedOutput(); err != nil {
-		t.Fatalf("repair recipe failed on commit-damaged store: %v\n%s", err, string(out))
+	// Renormalizing and committing the intact working copy repairs the commit-damaged blob; rm now succeeds.
+	if _, stderr, err := gitRun(te.storeDir, "add", "--renormalize", "--", "damaged.age"); err != nil {
+		t.Fatalf("git add --renormalize failed: %v (%s)", err, stderr)
+	}
+	if _, stderr, err := gitRun(te.storeDir, "commit", "-q", "--only", "-m", "Repair altered blob", "--", "damaged.age"); err != nil {
+		t.Fatalf("git commit repaired blob failed: %v (%s)", err, stderr)
 	}
 
 	blobCmd := exec.Command("git", "-C", te.storeDir, "cat-file", "blob", "HEAD:damaged.age")
@@ -1557,41 +1556,16 @@ func TestRmRefusesStaleAlteredBlobUntilRenormalized(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(repaired, crlfBytes) {
-		t.Fatalf("blob was not repaired by recipe: len=%d want=%d", len(repaired), len(crlfBytes))
+		t.Fatalf("blob was not repaired: len=%d want=%d", len(repaired), len(crlfBytes))
 	}
 
 	te.mustRun("rm", "damaged")
 }
 
-func extractReadmeShellBlock(t *testing.T, heading string) string {
-	t.Helper()
-	data, err := os.ReadFile("README.md")
-	if err != nil {
-		t.Fatalf("read README.md: %v", err)
-	}
-	_, after, ok := strings.Cut(string(data), heading)
-	if !ok {
-		t.Fatalf("heading %q not found in README.md", heading)
-	}
-	_, afterFence, ok := strings.Cut(after, "```sh\n")
-	if !ok {
-		t.Fatalf("sh code block not found after %q", heading)
-	}
-	block, _, ok := strings.Cut(afterFence, "\n```")
-	if !ok {
-		t.Fatalf("unterminated sh code block after %q", heading)
-	}
-	return block
-}
-
-func TestCheckoutAutocrlfDamagePreservesHeadAndRepairs(t *testing.T) {
+func TestCheckoutAutocrlfFixPreservesHead(t *testing.T) {
 	// Reproduce checkout-direction damage: 20 real secrets committed without .gitattributes
 	// (including a directory containing a space), cloned with core.autocrlf=true.
-	// 1. Applying the attribute-only Fix command must leave ALL HEAD blobs intact (0 damaged).
-	// 2. If restoring a file fails (non-writable directory), the README repair recipe aborts
-	//    non-zero and leaves ALL HEAD blobs intact (never commits damaged working copies).
-	// 3. Running the README repair recipe on a writable clone restores all checkout-damaged
-	//    working copies so every secret decrypts on disk and in HEAD with clean git status.
+	// Applying the attribute-only Fix command must leave ALL HEAD blobs intact (0 damaged).
 	te := newTestEnv(t)
 	te.mustRun("init")
 
@@ -1646,116 +1620,58 @@ func TestCheckoutAutocrlfDamagePreservesHeadAndRepairs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	makeDamagedClone := func(t *testing.T) string {
-		t.Helper()
-		cloneDir := filepath.Join(t.TempDir(), "clone")
-		cloneCmd := exec.Command("git", "-c", "core.autocrlf=true", "-c", "core.attributesFile=/dev/null", "clone", "--template=", te.storeDir, cloneDir)
-		cloneCmd.Env = gitEnv()
-		if out, err := cloneCmd.CombinedOutput(); err != nil {
-			t.Fatalf("git clone failed: %v\n%s", err, string(out))
-		}
-		if _, _, err := gitRun(cloneDir, "config", "core.autocrlf", "true"); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := gitRun(cloneDir, "config", "core.attributesFile", "/dev/null"); err != nil {
-			t.Fatal(err)
-		}
-		damagedOnDisk := 0
-		for _, e := range entries {
-			diskBytes, err := os.ReadFile(filepath.Join(cloneDir, filepath.FromSlash(e.name+".age")))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := decryptSecret(diskBytes, ids); err != nil {
-				damagedOnDisk++
-			}
-		}
-		if damagedOnDisk == 0 {
-			t.Fatal("expected at least one secret to be CRLF-damaged on checkout with core.autocrlf=true")
-		}
-		return cloneDir
+	cloneDir := filepath.Join(t.TempDir(), "clone")
+	cloneCmd := exec.Command("git", "-c", "core.autocrlf=true", "-c", "core.attributesFile=/dev/null", "clone", "--template=", te.storeDir, cloneDir)
+	cloneCmd.Env = gitEnv()
+	if out, err := cloneCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git clone failed: %v\n%s", err, string(out))
 	}
-
-	assertHeadIntact := func(t *testing.T, repoDir string) {
-		t.Helper()
-		for _, e := range entries {
-			blobCmd := exec.Command("git", "-C", repoDir, "cat-file", "blob", "HEAD:./"+e.name+".age")
-			blobCmd.Env = gitEnv()
-			blob, err := blobCmd.Output()
-			if err != nil {
-				t.Fatalf("cat-file %s: %v", e.name, err)
-			}
-			pt, err := decryptSecret(blob, ids)
-			if err != nil || string(pt) != e.val {
-				t.Fatalf("HEAD blob %s damaged: pt=%q err=%v", e.name, string(pt), err)
-			}
-		}
-	}
-
-	repairScript := extractReadmeShellBlock(t, "### Repairing converted `.age` files")
-
-	// Step 1: Attribute-only Fix leaves all HEAD blobs intact.
-	clone1 := makeDamagedClone(t)
-	if err := os.WriteFile(filepath.Join(clone1, ".gitattributes"), []byte("\n*.age binary\n"), 0o600); err != nil {
+	if _, _, err := gitRun(cloneDir, "config", "core.autocrlf", "true"); err != nil {
 		t.Fatal(err)
 	}
-	teClone1 := *te
-	teClone1.storeDir = clone1
-	teClone1.env = map[string]string{
-		"HOME":                te.env["HOME"],
-		"BPASS_STORE_DIR":     clone1,
-		"BPASS_IDENTITY_FILE": te.idFile,
-		"BPASS_TMPDIR":        te.tmpDir,
+	if _, _, err := gitRun(cloneDir, "config", "core.attributesFile", "/dev/null"); err != nil {
+		t.Fatal(err)
 	}
-	teClone1.mustRun("git", "add", "--", ".gitattributes")
-	teClone1.mustRun("git", "commit", "-q", "-m", "Mark .age files as binary")
-	assertHeadIntact(t, clone1)
-
-	// Step 2: If restoring fails (non-writable directory), the README repair recipe exits
-	// non-zero and leaves ALL HEAD blobs intact (must NOT commit damaged working copies).
-	if os.Geteuid() != 0 {
-		cloneLocked := makeDamagedClone(t)
-		lockedSub := filepath.Join(cloneLocked, "my dir")
-		if err := os.Chmod(lockedSub, 0o500); err != nil {
+	damagedOnDisk := 0
+	for _, e := range entries {
+		diskBytes, err := os.ReadFile(filepath.Join(cloneDir, filepath.FromSlash(e.name+".age")))
+		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(lockedSub, 0o700) })
-
-		failCmd := exec.Command("sh", "-c", repairScript)
-		failCmd.Dir = cloneLocked
-		failCmd.Env = gitEnv()
-		if err := failCmd.Run(); err == nil {
-			t.Fatal("expected README repair recipe to exit non-zero when directory is non-writable")
+		if _, err := decryptSecret(diskBytes, ids); err != nil {
+			damagedOnDisk++
 		}
-		assertHeadIntact(t, cloneLocked)
+	}
+	if damagedOnDisk == 0 {
+		t.Fatal("expected at least one secret to be CRLF-damaged on checkout with core.autocrlf=true")
 	}
 
-	// Step 3: Exact README repair recipe on a writable checkout-damaged clone repairs all 20
-	// secrets on disk AND in HEAD with clean git status.
-	clone2 := makeDamagedClone(t)
-	repairCmd := exec.Command("sh", "-c", repairScript)
-	repairCmd.Dir = clone2
-	repairCmd.Env = gitEnv()
-	if out, err := repairCmd.CombinedOutput(); err != nil {
-		t.Fatalf("README repair recipe failed on checkout-damaged store: %v\n%s", err, string(out))
+	// Attribute-only Fix leaves all HEAD blobs intact.
+	if err := os.WriteFile(filepath.Join(cloneDir, ".gitattributes"), []byte("\n*.age binary\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-
-	teClone2 := *te
-	teClone2.storeDir = clone2
-	teClone2.env = map[string]string{
+	teClone := *te
+	teClone.storeDir = cloneDir
+	teClone.env = map[string]string{
 		"HOME":                te.env["HOME"],
-		"BPASS_STORE_DIR":     clone2,
+		"BPASS_STORE_DIR":     cloneDir,
 		"BPASS_IDENTITY_FILE": te.idFile,
 		"BPASS_TMPDIR":        te.tmpDir,
 	}
+	teClone.mustRun("git", "add", "--", ".gitattributes")
+	teClone.mustRun("git", "commit", "-q", "-m", "Mark .age files as binary")
+
 	for _, e := range entries {
-		if got, _ := teClone2.mustRun("show", e.name); got != e.val {
-			t.Fatalf("repaired secret %s = %q, want %q", e.name, got, e.val)
+		blobCmd := exec.Command("git", "-C", cloneDir, "cat-file", "blob", "HEAD:./"+e.name+".age")
+		blobCmd.Env = gitEnv()
+		blob, err := blobCmd.Output()
+		if err != nil {
+			t.Fatalf("cat-file %s: %v", e.name, err)
 		}
-	}
-	assertHeadIntact(t, clone2)
-	if st, err := gitStatusPorcelain(clone2); err != nil || st != "" {
-		t.Fatalf("expected clean git status after repair recipe, got (%q, %v)", st, err)
+		pt, err := decryptSecret(blob, ids)
+		if err != nil || string(pt) != e.val {
+			t.Fatalf("HEAD blob %s damaged: pt=%q err=%v", e.name, string(pt), err)
+		}
 	}
 }
 
