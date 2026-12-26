@@ -252,11 +252,11 @@ func TestEditShowLsScopedCommitAndLeftoverWarning(t *testing.T) {
 	// Create a leftover dead-PID directory and verify show prints warning ONLY to stderr
 	// while stdout stays verbatim.
 	deadCmd := exec.Command("true")
-	if err := deadCmd.Run(); err != nil {
+	if err = deadCmd.Run(); err != nil {
 		t.Fatal(err)
 	}
 	deadDir := filepath.Join(te.tmpDir, fmt.Sprintf("bpass-%d-dead1234", deadCmd.Process.Pid))
-	if err := os.Mkdir(deadDir, 0o700); err != nil {
+	if err = os.Mkdir(deadDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	stdout, stderr := te.mustRun("show", "work/email")
@@ -292,7 +292,7 @@ func TestEditShowLsScopedCommitAndLeftoverWarning(t *testing.T) {
 	if !strings.Contains(stderr, "empty/new unchanged") {
 		t.Fatalf("expected unchanged for empty new secret, got %q", stderr)
 	}
-	if _, err := os.Stat(filepath.Join(te.storeDir, "empty", "new.age")); !os.IsNotExist(err) {
+	if _, statErr := os.Stat(filepath.Join(te.storeDir, "empty", "new.age")); !os.IsNotExist(statErr) {
 		t.Fatal("empty new secret should not be written")
 	}
 
@@ -316,7 +316,7 @@ func TestEditShowLsScopedCommitAndLeftoverWarning(t *testing.T) {
 
 	// Symlinked store root must still list everything.
 	storeLink := filepath.Join(t.TempDir(), "linked-store")
-	if err := os.Symlink(te.storeDir, storeLink); err != nil {
+	if err = os.Symlink(te.storeDir, storeLink); err != nil {
 		t.Fatal(err)
 	}
 	te.env["BPASS_STORE_DIR"] = storeLink
@@ -360,17 +360,17 @@ printf 'x' >> %q
 	}
 	_ = os.RemoveAll(filepath.Dir(recoveryPath))
 	// Restore clean secret from git.
-	if _, _, err := gitRun(te.storeDir, "checkout", "--", "app/db.age"); err != nil {
+	if _, _, err = gitRun(te.storeDir, "checkout", "--", "app/db.age"); err != nil {
 		t.Fatal(err)
 	}
 
 	// 2. Git commit failure after atomic rename: secret IS saved on disk, temp dir IS deleted.
 	hookDir := t.TempDir()
 	hookPath := filepath.Join(hookDir, "pre-commit")
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho hook-rejected >&2\nexit 1\n"), 0o700); err != nil {
+	if err = os.WriteFile(hookPath, []byte("#!/bin/sh\necho hook-rejected >&2\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := gitRun(te.storeDir, "config", "core.hooksPath", hookDir); err != nil {
+	if _, _, err = gitRun(te.storeDir, "config", "core.hooksPath", hookDir); err != nil {
 		t.Fatal(err)
 	}
 	te.setEditorScript(`printf 'v2-saved-despite-git\n' > "$1"`)
@@ -395,7 +395,7 @@ printf 'x' >> %q
 	otherID, _ := age.GenerateHybridIdentity()
 	recPath := filepath.Join(te.storeDir, ".age-recipients")
 	origRec, _ := os.ReadFile(recPath)
-	if err := os.WriteFile(recPath, append(origRec, []byte(otherID.Recipient().String()+"\n")...), 0o600); err != nil {
+	if err = os.WriteFile(recPath, append(origRec, []byte(otherID.Recipient().String()+"\n")...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	te.setEditorScript(`printf 'should-not-run\n' > "$1"`)
@@ -407,7 +407,7 @@ printf 'x' >> %q
 
 	// 4. Subdirectory .age-recipients refuses edit.
 	subRec := filepath.Join(te.storeDir, "app", ".age-recipients")
-	if err := os.WriteFile(subRec, origRec, 0o600); err != nil {
+	if err = os.WriteFile(subRec, origRec, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	code, _, stderr = te.run("edit", "app/db")
@@ -420,7 +420,7 @@ printf 'x' >> %q
 	headSHA, _, _ := gitRun(te.storeDir, "rev-parse", "HEAD")
 	for _, ref := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD"} {
 		refPath := filepath.Join(te.storeDir, ".git", ref)
-		if err := os.WriteFile(refPath, []byte(headSHA), 0o600); err != nil {
+		if err = os.WriteFile(refPath, []byte(headSHA), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, _, stderr = te.run("edit", "app/db")
@@ -796,7 +796,7 @@ func TestCaseMismatchOnCaseInsensitiveFS(t *testing.T) {
 	nfc := "caf\u00e9"
 	nfd := "cafe\u0301"
 	if err := os.WriteFile(filepath.Join(probeDir, nfc), []byte("x"), 0o600); err == nil {
-		if _, err := os.Lstat(filepath.Join(probeDir, nfd)); err == nil {
+		if _, statErr := os.Lstat(filepath.Join(probeDir, nfd)); statErr == nil {
 			te.setEditorScript(`printf 'nfc-secret\n' > "$1"`)
 			te.mustRun("edit", nfc)
 			for _, cmd := range [][]string{{"show", nfd}, {"edit", nfd}, {"rm", nfd}, {"mv", nfd, "moved"}} {
@@ -931,8 +931,8 @@ func TestGitInProgressOpsBlockMutations(t *testing.T) {
 	idxCmd := exec.Command("git", "-C", te.storeDir, "update-index", "--index-info")
 	idxCmd.Env = gitEnv()
 	idxCmd.Stdin = strings.NewReader(fmt.Sprintf("100644 %s 1\ts1.age\n100644 %s 2\ts1.age\n100644 %s 3\ts1.age\n", blob, blob, blob))
-	if out, err := idxCmd.CombinedOutput(); err != nil {
-		t.Fatalf("update-index failed: %v\n%s", err, string(out))
+	if out, idxErr := idxCmd.CombinedOutput(); idxErr != nil {
+		t.Fatalf("update-index failed: %v\n%s", idxErr, string(out))
 	}
 	for _, args := range [][]string{{"edit", "s1"}, {"rm", "s1"}, {"mv", "s1", "s2"}} {
 		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "unmerged conflict") {
@@ -1147,7 +1147,7 @@ func TestInitTightensExistingStoreDirAndLsSkipsFIFO(t *testing.T) {
 
 	// FIFO with .age suffix must not appear in bpass ls.
 	fifo := filepath.Join(te.storeDir, "pipe.age")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+	if err = syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, _ := te.mustRun("ls")
@@ -1281,18 +1281,18 @@ func TestEditRoundTripDecryptSelfCheckFailure(t *testing.T) {
 			}
 
 			// Old .age on disk must be byte-for-byte identical.
-			afterCT, err := os.ReadFile(secretPath)
-			if err != nil {
-				t.Fatal(err)
+			afterCT, readErr := os.ReadFile(secretPath)
+			if readErr != nil {
+				t.Fatal(readErr)
 			}
 			if !bytes.Equal(afterCT, origCT) {
 				t.Fatal("old .age file was modified despite defective encryption")
 			}
 
 			// No new commit created.
-			headAfter, _, err := gitRun(te.storeDir, "rev-parse", "HEAD")
-			if err != nil {
-				t.Fatal(err)
+			headAfter, _, headErr := gitRun(te.storeDir, "rev-parse", "HEAD")
+			if headErr != nil {
+				t.Fatal(headErr)
 			}
 			if headAfter != headBefore {
 				t.Fatalf("unexpected commit created: before=%s after=%s", strings.TrimSpace(headBefore), strings.TrimSpace(headAfter))
@@ -1308,9 +1308,9 @@ func TestEditRoundTripDecryptSelfCheckFailure(t *testing.T) {
 			if recoveryPath == "" {
 				t.Fatalf("missing recovery path in stderr: %q", stderr)
 			}
-			recovered, err := os.ReadFile(recoveryPath)
-			if err != nil || string(recovered) != "new-edited-value\n" {
-				t.Fatalf("recovered plaintext = (%q, %v), want %q", string(recovered), err, "new-edited-value\n")
+			recovered, recErr := os.ReadFile(recoveryPath)
+			if recErr != nil || string(recovered) != "new-edited-value\n" {
+				t.Fatalf("recovered plaintext = (%q, %v), want %q", string(recovered), recErr, "new-edited-value\n")
 			}
 			_ = os.RemoveAll(filepath.Dir(recoveryPath))
 		})
@@ -1320,23 +1320,23 @@ func TestEditRoundTripDecryptSelfCheckFailure(t *testing.T) {
 	// omits the 2nd identity, edit fails and preserves both old .age and edited plaintext.
 	t.Run("multi_identity_missing_second_recipient", func(t *testing.T) {
 		te2 := newTestEnv(t)
-		id1, err := age.GenerateHybridIdentity()
-		if err != nil {
-			t.Fatal(err)
+		id1, idErr := age.GenerateHybridIdentity()
+		if idErr != nil {
+			t.Fatal(idErr)
 		}
-		id2, err := age.GenerateHybridIdentity()
-		if err != nil {
-			t.Fatal(err)
+		id2, idErr := age.GenerateHybridIdentity()
+		if idErr != nil {
+			t.Fatal(idErr)
 		}
-		if err := os.MkdirAll(filepath.Dir(te2.idFile), 0o700); err != nil {
-			t.Fatal(err)
+		if idErr = os.MkdirAll(filepath.Dir(te2.idFile), 0o700); idErr != nil {
+			t.Fatal(idErr)
 		}
-		ctID, err := encryptIdentity([]*age.HybridIdentity{id1, id2}, []byte(te2.pass), 10)
-		if err != nil {
-			t.Fatal(err)
+		ctID, idErr := encryptIdentity([]*age.HybridIdentity{id1, id2}, []byte(te2.pass), 10)
+		if idErr != nil {
+			t.Fatal(idErr)
 		}
-		if err := writeFileAtomic(te2.idFile, ctID, 0o600); err != nil {
-			t.Fatal(err)
+		if idErr = writeFileAtomic(te2.idFile, ctID); idErr != nil {
+			t.Fatal(idErr)
 		}
 		te2.mustRun("init")
 
@@ -1361,7 +1361,7 @@ func TestEditRoundTripDecryptSelfCheckFailure(t *testing.T) {
 		if !strings.Contains(errBuf.String(), "post-encryption self-check failed") {
 			t.Fatalf("expected self-check error in stderr, got %q", errBuf.String())
 		}
-		if _, err := os.Stat(filepath.Join(te2.storeDir, "multi", "key.age")); !os.IsNotExist(err) {
+		if _, statErr := os.Stat(filepath.Join(te2.storeDir, "multi", "key.age")); !os.IsNotExist(statErr) {
 			t.Fatal("undecryptable multi-id secret should not have been written")
 		}
 		for line := range strings.SplitSeq(errBuf.String(), "\n") {
@@ -1601,44 +1601,44 @@ func TestCheckoutAutocrlfFixPreservesHead(t *testing.T) {
 		name := fmt.Sprintf("my dir/s%02d", i)
 		val := fmt.Sprintf("checkout-secret-%02d\n", i)
 		entries = append(entries, entry{name, val})
-		ct, err := encryptSecret([]byte(val), []*age.HybridRecipient{rec})
-		if err != nil {
-			t.Fatal(err)
+		ct, encErr := encryptSecret([]byte(val), []*age.HybridRecipient{rec})
+		if encErr != nil {
+			t.Fatal(encErr)
 		}
 		p := filepath.Join(te.storeDir, filepath.FromSlash(name+".age"))
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
+		if mkErr := os.MkdirAll(filepath.Dir(p), 0o700); mkErr != nil {
+			t.Fatal(mkErr)
 		}
-		if err := os.WriteFile(p, ct, 0o600); err != nil {
-			t.Fatal(err)
+		if wrErr := os.WriteFile(p, ct, 0o600); wrErr != nil {
+			t.Fatal(wrErr)
 		}
 	}
-	if _, _, err := gitRun(te.storeDir, "add", "--", "."); err != nil {
+	if _, _, err = gitRun(te.storeDir, "add", "--", "."); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := gitRun(te.storeDir, "commit", "-q", "-m", "add 20 secrets without gitattributes"); err != nil {
+	if _, _, err = gitRun(te.storeDir, "commit", "-q", "-m", "add 20 secrets without gitattributes"); err != nil {
 		t.Fatal(err)
 	}
 
 	cloneDir := filepath.Join(t.TempDir(), "clone")
 	cloneCmd := exec.Command("git", "-c", "core.autocrlf=true", "-c", "core.attributesFile=/dev/null", "clone", "--template=", te.storeDir, cloneDir)
 	cloneCmd.Env = gitEnv()
-	if out, err := cloneCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git clone failed: %v\n%s", err, string(out))
+	if out, cloneErr := cloneCmd.CombinedOutput(); cloneErr != nil {
+		t.Fatalf("git clone failed: %v\n%s", cloneErr, string(out))
 	}
-	if _, _, err := gitRun(cloneDir, "config", "core.autocrlf", "true"); err != nil {
+	if _, _, err = gitRun(cloneDir, "config", "core.autocrlf", "true"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := gitRun(cloneDir, "config", "core.attributesFile", "/dev/null"); err != nil {
+	if _, _, err = gitRun(cloneDir, "config", "core.attributesFile", "/dev/null"); err != nil {
 		t.Fatal(err)
 	}
 	damagedOnDisk := 0
 	for _, e := range entries {
-		diskBytes, err := os.ReadFile(filepath.Join(cloneDir, filepath.FromSlash(e.name+".age")))
-		if err != nil {
-			t.Fatal(err)
+		diskBytes, readErr := os.ReadFile(filepath.Join(cloneDir, filepath.FromSlash(e.name+".age")))
+		if readErr != nil {
+			t.Fatal(readErr)
 		}
-		if _, err := decryptSecret(diskBytes, ids); err != nil {
+		if _, decErr := decryptSecret(diskBytes, ids); decErr != nil {
 			damagedOnDisk++
 		}
 	}
@@ -1647,7 +1647,7 @@ func TestCheckoutAutocrlfFixPreservesHead(t *testing.T) {
 	}
 
 	// Attribute-only Fix leaves all HEAD blobs intact.
-	if err := os.WriteFile(filepath.Join(cloneDir, ".gitattributes"), []byte("\n*.age binary\n"), 0o600); err != nil {
+	if err = os.WriteFile(filepath.Join(cloneDir, ".gitattributes"), []byte("\n*.age binary\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	teClone := *te
@@ -1664,13 +1664,13 @@ func TestCheckoutAutocrlfFixPreservesHead(t *testing.T) {
 	for _, e := range entries {
 		blobCmd := exec.Command("git", "-C", cloneDir, "cat-file", "blob", "HEAD:./"+e.name+".age")
 		blobCmd.Env = gitEnv()
-		blob, err := blobCmd.Output()
-		if err != nil {
-			t.Fatalf("cat-file %s: %v", e.name, err)
+		blob, blobErr := blobCmd.Output()
+		if blobErr != nil {
+			t.Fatalf("cat-file %s: %v", e.name, blobErr)
 		}
-		pt, err := decryptSecret(blob, ids)
-		if err != nil || string(pt) != e.val {
-			t.Fatalf("HEAD blob %s damaged: pt=%q err=%v", e.name, string(pt), err)
+		pt, decErr := decryptSecret(blob, ids)
+		if decErr != nil || string(pt) != e.val {
+			t.Fatalf("HEAD blob %s damaged: pt=%q err=%v", e.name, string(pt), decErr)
 		}
 	}
 }
@@ -1810,14 +1810,14 @@ func TestReadmePassphraseRecipeKeepsOldIdentityOnFailure(t *testing.T) {
 
 	bpassBin := filepath.Join(t.TempDir(), "bpass")
 	build := exec.Command("go", "build", "-o", bpassBin, ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	if out, buildErr := build.CombinedOutput(); buildErr != nil {
+		t.Fatalf("go build failed: %v\n%s", buildErr, string(out))
 	}
 
 	// Simulate the README && chain from the verification step onward using an invalid $id.new
 	// (no TTY prompt needed since invalid header fails before prompting).
 	newID := te.idFile + ".new"
-	if err := os.WriteFile(newID, []byte("not-a-valid-age-identity\n"), 0o600); err != nil {
+	if err = os.WriteFile(newID, []byte("not-a-valid-age-identity\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	script := fmt.Sprintf(
@@ -1829,7 +1829,7 @@ func TestReadmePassphraseRecipeKeepsOldIdentityOnFailure(t *testing.T) {
 		"BPASS_STORE_DIR="+te.storeDir,
 		"BPASS_TMPDIR="+te.tmpDir,
 	)
-	if err := cmd.Run(); err == nil {
+	if err = cmd.Run(); err == nil {
 		t.Fatal("expected README recipe chain to fail on invalid new identity")
 	}
 
@@ -1840,8 +1840,8 @@ func TestReadmePassphraseRecipeKeepsOldIdentityOnFailure(t *testing.T) {
 	if !bytes.Equal(afterID, origID) {
 		t.Fatal("original identity file was modified after failed recipe verification")
 	}
-	if _, err := os.Stat(te.idFile + ".old"); !os.IsNotExist(err) {
-		t.Fatalf("expected %s.old not to be created on failed verification, stat err=%v", te.idFile, err)
+	if _, statErr := os.Stat(te.idFile + ".old"); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s.old not to be created on failed verification, stat err=%v", te.idFile, statErr)
 	}
 	if got, _ := te.mustRun("show", "recipe/entry"); got != "recipe-secret\n" {
 		t.Fatalf("secret no longer decrypts with preserved identity: %q", got)

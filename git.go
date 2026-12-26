@@ -111,7 +111,7 @@ func gitInProgressOp(storeDir string) string {
 			if !filepath.IsAbs(p) {
 				p = filepath.Join(storeDir, p)
 			}
-			if _, err := os.Stat(p); err == nil {
+			if _, statErr := os.Stat(p); statErr == nil {
 				return "rebase"
 			}
 		}
@@ -196,7 +196,7 @@ func ensureAgeBinaryGitAttributes(storeDir string) error {
 		out.WriteByte('\n')
 	}
 	out.WriteString("*.age binary\n")
-	if err := writeFileAtomic(attrPath, out.Bytes(), 0o600); err != nil {
+	if err = writeFileAtomic(attrPath, out.Bytes()); err != nil {
 		return fmt.Errorf("failed to write .gitattributes: %w", err)
 	}
 	return nil
@@ -265,8 +265,7 @@ func gitPassthrough(a *app, storeDir string, args []string) int {
 				return 128 + int(s)
 			}
 		}
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 			return ee.ExitCode()
 		}
 		_, _ = fmt.Fprintf(a.stderr, "bpass: git failed: %v\n", err)

@@ -49,7 +49,7 @@ func TestInteropAgeV140(t *testing.T) {
 		t.Fatal(err)
 	}
 	plainID := filepath.Join(t.TempDir(), "plain.key")
-	if err := os.WriteFile(plainID, idPT, 0o600); err != nil {
+	if err = os.WriteFile(plainID, idPT, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -67,7 +67,7 @@ func TestInteropAgeV140(t *testing.T) {
 	fromAgePath := filepath.Join(te.storeDir, "shared", "from-age.age")
 	cmd := exec.Command(ageBin, "-e", "-R", filepath.Join(te.storeDir, ".age-recipients"), "-o", fromAgePath)
 	cmd.Stdin = strings.NewReader(fromAgeVal)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err = cmd.CombinedOutput(); err != nil {
 		t.Fatalf("age -e -R .age-recipients failed: %v\n%s", err, string(out))
 	}
 

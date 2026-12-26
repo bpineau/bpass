@@ -202,7 +202,7 @@ func prepareEditor(a *app) (*preparedEditor, error) {
 		return nil, err
 	}
 	edBin, edArgs := words[0], words[1:]
-	if _, err := exec.LookPath(edBin); err != nil {
+	if _, err = exec.LookPath(edBin); err != nil {
 		return nil, fmt.Errorf("editor %q not found in PATH: %w", edBin, err)
 	}
 	kind := detectEditorKind(edBin)
@@ -215,9 +215,8 @@ func prepareEditor(a *app) (*preparedEditor, error) {
 }
 
 func exitSignal(err error) os.Signal {
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		if ws, isWS := ee.Sys().(syscall.WaitStatus); isWS && ws.Signaled() {
 			return ws.Signal()
 		}
 	}

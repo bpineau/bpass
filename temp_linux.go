@@ -30,7 +30,7 @@ func defaultTempBase() (string, bool, error) {
 	if err != nil || !fi.IsDir() {
 		return "", false, errors.New("/dev/shm is not a writable tmpfs; set BPASS_TMPDIR to override")
 	}
-	if err := unix.Access(linuxShmDir, unix.W_OK); err != nil {
+	if err = unix.Access(linuxShmDir, unix.W_OK); err != nil {
 		return "", false, errors.New("/dev/shm is not a writable tmpfs; set BPASS_TMPDIR to override")
 	}
 	if !isTmpfs(linuxShmDir) {

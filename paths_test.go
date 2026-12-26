@@ -296,7 +296,7 @@ func TestWriteFileAtomicAndPrune(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "secret.age")
 
-	if err := writeFileAtomic(target, []byte("v1"), 0o600); err != nil {
+	if err := writeFileAtomic(target, []byte("v1")); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Lstat(target)
@@ -309,23 +309,23 @@ func TestWriteFileAtomicAndPrune(t *testing.T) {
 
 	// Refuse overwriting a symlink.
 	link := filepath.Join(dir, "sym.age")
-	if err := os.Symlink(target, link); err != nil {
+	if err = os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeFileAtomic(link, []byte("evil"), 0o600); err == nil {
+	if err = writeFileAtomic(link, []byte("evil")); err == nil {
 		t.Fatal("expected error overwriting symlink")
 	}
 
 	// Prune empty parent directories up to root without deleting root.
 	nested := filepath.Join(dir, "a", "b", "c", "s.age")
-	if err := os.MkdirAll(filepath.Dir(nested), 0o700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(nested), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	pruneEmptyDirs(dir, nested)
-	if _, err := os.Stat(filepath.Join(dir, "a")); !os.IsNotExist(err) {
-		t.Fatalf("expected nested empty dirs to be removed, stat err=%v", err)
+	if _, statErr := os.Stat(filepath.Join(dir, "a")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected nested empty dirs to be removed, stat err=%v", statErr)
 	}
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("store root must not be removed: %v", err)
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatalf("store root must not be removed: %v", statErr)
 	}
 }

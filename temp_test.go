@@ -73,35 +73,35 @@ func TestSecretTempPermissionsAndZeroFill(t *testing.T) {
 	// Verify secretTemp.remove() recursively walks subdirectories, handles 0400 files,
 	// and zero-fills inodes before unlinking (observed via hardlinks outside tmp.dir).
 	nestedDir := filepath.Join(tmp.dir, "sub")
-	if err := os.Mkdir(nestedDir, 0o700); err != nil {
+	if err = os.Mkdir(nestedDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	roFile := filepath.Join(nestedDir, "readonly.bak")
-	if err := os.WriteFile(roFile, []byte("nested-ro-secret"), 0o400); err != nil {
+	if err = os.WriteFile(roFile, []byte("nested-ro-secret"), 0o400); err != nil {
 		t.Fatal(err)
 	}
 	probeBase := t.TempDir()
 	secretLink := filepath.Join(probeBase, "secret.link")
 	roLink := filepath.Join(probeBase, "ro.link")
-	if err := os.Link(tmp.path, secretLink); err != nil {
+	if err = os.Link(tmp.path, secretLink); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(roFile, roLink); err != nil {
+	if err = os.Link(roFile, roLink); err != nil {
 		t.Fatal(err)
 	}
 
 	dirPath := tmp.dir
-	if err := tmp.remove(); err != nil {
+	if err = tmp.remove(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(dirPath); !os.IsNotExist(err) {
-		t.Fatalf("temp dir should be deleted, stat err=%v", err)
+	if _, statErr := os.Stat(dirPath); !os.IsNotExist(statErr) {
+		t.Fatalf("temp dir should be deleted, stat err=%v", statErr)
 	}
-	if data, err := os.ReadFile(secretLink); err != nil || !bytes.Equal(data, make([]byte, len("sensitive plaintext"))) {
-		t.Fatalf("remove() did not zero-fill secret file: data=%x err=%v", data, err)
+	if data, readErr := os.ReadFile(secretLink); readErr != nil || !bytes.Equal(data, make([]byte, len("sensitive plaintext"))) {
+		t.Fatalf("remove() did not zero-fill secret file: data=%x err=%v", data, readErr)
 	}
-	if roData, err := os.ReadFile(roLink); err != nil || !bytes.Equal(roData, make([]byte, len("nested-ro-secret"))) {
-		t.Fatalf("remove() did not recursively zero-fill 0400 nested file: data=%x err=%v", roData, err)
+	if roData, readErr := os.ReadFile(roLink); readErr != nil || !bytes.Equal(roData, make([]byte, len("nested-ro-secret"))) {
+		t.Fatalf("remove() did not recursively zero-fill 0400 nested file: data=%x err=%v", roData, readErr)
 	}
 }
 

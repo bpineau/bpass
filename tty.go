@@ -122,9 +122,9 @@ func (a *app) unlockIdentities(identityPath string) ([]*age.HybridIdentity, erro
 	}
 
 	for attempt := 1; attempt <= maxPassphraseAttempts; attempt++ {
-		pw, err := a.prompter("Enter passphrase for identity: ")
-		if err != nil {
-			return nil, err
+		pw, promptErr := a.prompter("Enter passphrase for identity: ")
+		if promptErr != nil {
+			return nil, promptErr
 		}
 		if len(pw) == 0 {
 			if attempt < maxPassphraseAttempts {
@@ -133,22 +133,21 @@ func (a *app) unlockIdentities(identityPath string) ([]*age.HybridIdentity, erro
 			}
 			return nil, errors.New("passphrase cannot be empty")
 		}
-		pt, err := decryptIdentityBytes(ct, pw)
+		pt, decErr := decryptIdentityBytes(ct, pw)
 		clear(pw)
-		if err == nil {
+		if decErr == nil {
 			defer clear(pt)
 			return parsePQIdentities(pt)
 		}
 
-		var noMatch *age.NoIdentityMatchError
-		if errors.As(err, &noMatch) && slices.Equal(noMatch.StanzaTypes, []string{"scrypt"}) {
+		if noMatch, ok := errors.AsType[*age.NoIdentityMatchError](decErr); ok && slices.Equal(noMatch.StanzaTypes, []string{"scrypt"}) {
 			if attempt < maxPassphraseAttempts {
 				_, _ = fmt.Fprintln(a.stderr, "bpass: wrong passphrase, try again")
 				continue
 			}
 			return nil, fmt.Errorf("wrong passphrase (%d attempts failed)", maxPassphraseAttempts)
 		}
-		return nil, err
+		return nil, decErr
 	}
 	return nil, errors.New("failed to unlock identity")
 }

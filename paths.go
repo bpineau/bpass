@@ -181,21 +181,21 @@ func canonicalRoot(storeDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	real, err := filepath.EvalSymlinks(abs)
+	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return "", err
 	}
-	fi, err := os.Stat(real)
+	fi, err := os.Stat(resolved)
 	if err != nil {
 		return "", err
 	}
 	if !fi.IsDir() {
 		return "", fmt.Errorf("store path %s is not a directory", storeDir)
 	}
-	return filepath.Clean(real), nil
+	return filepath.Clean(resolved), nil
 }
 
-func resolveSecretPath(storeDir, name string) (absPath, relPath string, err error) {
+func resolveSecretPath(storeDir, name string) (string, string, error) {
 	if err := validateSecretName(name); err != nil {
 		return "", "", err
 	}
@@ -204,7 +204,7 @@ func resolveSecretPath(storeDir, name string) (absPath, relPath string, err erro
 		return "", "", err
 	}
 
-	relPath = name + ".age"
+	relPath := name + ".age"
 	target := filepath.Join(root, filepath.FromSlash(relPath))
 	if !strings.HasPrefix(target, root+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("secret path %q escapes store root", name)
@@ -215,18 +215,18 @@ func resolveSecretPath(storeDir, name string) (absPath, relPath string, err erro
 	longestExisting := root
 	for i, part := range parts {
 		cur = filepath.Join(cur, part)
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+		fi, statErr := os.Lstat(cur)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
 				break
 			}
-			return "", "", err
+			return "", "", statErr
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return "", "", fmt.Errorf("refusing symlink in secret path: %s", part)
 		}
-		if err := checkExactCase(filepath.Dir(cur), part, fi); err != nil {
-			return "", "", fmt.Errorf("invalid secret name %q: %w", name, err)
+		if caseErr := checkExactCase(filepath.Dir(cur), part, fi); caseErr != nil {
+			return "", "", fmt.Errorf("invalid secret name %q: %w", name, caseErr)
 		}
 		if i < len(parts)-1 && !fi.IsDir() {
 			return "", "", fmt.Errorf("parent path %q is not a directory", part)
@@ -263,7 +263,7 @@ func checkExactCase(parentDir, wantName string, fi os.FileInfo) error {
 		}
 	}
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && os.SameFile(fi, info) {
+		if info, infoErr := e.Info(); infoErr == nil && os.SameFile(fi, info) {
 			return fmt.Errorf("path component %q aliases existing %q (Unicode normalization or case mismatch)", wantName, e.Name())
 		}
 	}
@@ -283,28 +283,28 @@ func checkNoSubdirRecipients(storeDir, name string) error {
 	for _, part := range parts[:len(parts)-1] {
 		cur = filepath.Join(cur, part)
 		cand := filepath.Join(cur, ".age-recipients")
-		if _, err := os.Lstat(cand); err == nil {
+		if _, statErr := os.Lstat(cand); statErr == nil {
 			rel, _ := filepath.Rel(root, cand)
 			return fmt.Errorf("subdirectory recipients file %q is not supported", filepath.ToSlash(rel))
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
 	}
 	return nil
 }
 
-func checkNoSymlinkFile(path string) (os.FileInfo, error) {
+func checkNoSymlinkFile(path string) error {
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink: %s", path)
+		return fmt.Errorf("refusing symlink: %s", path)
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file: %s", path)
+		return fmt.Errorf("not a regular file: %s", path)
 	}
-	return fi, nil
+	return nil
 }
 
 func readRegularNoFollow(path string, limit int64, requirePrivate bool) ([]byte, error) {
@@ -339,16 +339,16 @@ func readRegularNoFollow(path string, limit int64, requirePrivate bool) ([]byte,
 	return buf, nil
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	if fi, err := os.Lstat(path); err == nil {
+func writeFileAtomic(path string, data []byte) error {
+	if fi, statErr := os.Lstat(path); statErr == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to overwrite symlink: %s", path)
 		}
 		if fi.IsDir() {
 			return fmt.Errorf("refusing to overwrite directory: %s", path)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
 	}
 
 	dir := filepath.Dir(path)
@@ -364,27 +364,27 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		}
 	}()
 
-	if _, err := tmp.Write(data); err != nil {
+	if _, err = tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(perm); err != nil {
+	if err = tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err = tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err = tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err = os.Rename(tmpName, path); err != nil {
 		return err
 	}
 	cleanup = false
 
-	if d, err := os.Open(dir); err == nil {
+	if d, openErr := os.Open(dir); openErr == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}
@@ -397,14 +397,14 @@ func pruneEmptyDirs(storeDir, filePath string) {
 		return
 	}
 	dir := filepath.Dir(filePath)
-	if abs, err := filepath.Abs(dir); err == nil {
+	if abs, absErr := filepath.Abs(dir); absErr == nil {
 		dir = abs
 	}
-	if real, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = filepath.Clean(real)
+	if resolved, symErr := filepath.EvalSymlinks(dir); symErr == nil {
+		dir = filepath.Clean(resolved)
 	}
 	for dir != root && strings.HasPrefix(dir, root+string(filepath.Separator)) {
-		if err := os.Remove(dir); err != nil {
+		if rmErr := os.Remove(dir); rmErr != nil {
 			break
 		}
 		dir = filepath.Dir(dir)

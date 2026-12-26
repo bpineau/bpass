@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,13 +38,13 @@ func TestEncryptDecryptSecretAndIntegrity(t *testing.T) {
 		bytes.Repeat([]byte("A"), 150*1024), // multi-chunk (>64 KiB)
 	}
 	for i, want := range payloads {
-		ct, err := encryptSecret(want, []*age.HybridRecipient{id.Recipient()})
-		if err != nil {
-			t.Fatalf("case %d encryptSecret: %v", i, err)
+		ct, encErr := encryptSecret(want, []*age.HybridRecipient{id.Recipient()})
+		if encErr != nil {
+			t.Fatalf("case %d encryptSecret: %v", i, encErr)
 		}
-		got, err := decryptSecret(ct, []*age.HybridIdentity{id})
-		if err != nil {
-			t.Fatalf("case %d decryptSecret: %v", i, err)
+		got, decErr := decryptSecret(ct, []*age.HybridIdentity{id})
+		if decErr != nil {
+			t.Fatalf("case %d decryptSecret: %v", i, decErr)
 		}
 		if !bytes.Equal(got, want) {
 			t.Fatalf("case %d mismatch: len(got)=%d len(want)=%d", i, len(got), len(want))
@@ -55,7 +56,7 @@ func TestEncryptDecryptSecretAndIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := decryptSecret(ct, []*age.HybridIdentity{other}); err != errNoMatchingIdentity {
+	if _, err = decryptSecret(ct, []*age.HybridIdentity{other}); !errors.Is(err, errNoMatchingIdentity) {
 		t.Fatalf("wrong identity err = %v, want errNoMatchingIdentity", err)
 	}
 
@@ -64,16 +65,16 @@ func TestEncryptDecryptSecretAndIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := decryptSecret(bigCT[:len(bigCT)-10], []*age.HybridIdentity{id}); err != errInvalidAgeFile {
+	if _, err = decryptSecret(bigCT[:len(bigCT)-10], []*age.HybridIdentity{id}); !errors.Is(err, errInvalidAgeFile) {
 		t.Fatalf("truncated ct err = %v, want errInvalidAgeFile", err)
 	}
 	corrupted := slices.Clone(bigCT)
 	corrupted[len(corrupted)-5] ^= 0xff
-	if _, err := decryptSecret(corrupted, []*age.HybridIdentity{id}); err != errInvalidAgeFile {
+	if _, err = decryptSecret(corrupted, []*age.HybridIdentity{id}); !errors.Is(err, errInvalidAgeFile) {
 		t.Fatalf("corrupted ct err = %v, want errInvalidAgeFile", err)
 	}
 	withTrailing := append(slices.Clone(bigCT), 'x')
-	if _, err := decryptSecret(withTrailing, []*age.HybridIdentity{id}); err != errInvalidAgeFile {
+	if _, err = decryptSecret(withTrailing, []*age.HybridIdentity{id}); !errors.Is(err, errInvalidAgeFile) {
 		t.Fatalf("trailing garbage err = %v, want errInvalidAgeFile", err)
 	}
 }
@@ -87,31 +88,31 @@ func TestErrorScrubbingNoSecretLeak(t *testing.T) {
 
 	// Plaintext accidentally stored instead of ciphertext must never leak in error.
 	secretPlain := []byte("TOP_SECRET_PASSWORD_99999\n")
-	if _, err := decryptSecret(secretPlain, []*age.HybridIdentity{id}); err == nil || strings.Contains(err.Error(), "TOP_SECRET") {
+	if _, err = decryptSecret(secretPlain, []*age.HybridIdentity{id}); err == nil || strings.Contains(err.Error(), "TOP_SECRET") {
 		t.Fatalf("decryptSecret leaked plaintext or succeeded: %v", err)
 	}
-	if _, err := decryptIdentityBytes(secretPlain, []byte("pw")); err == nil || strings.Contains(err.Error(), "TOP_SECRET") {
+	if _, err = decryptIdentityBytes(secretPlain, []byte("pw")); err == nil || strings.Contains(err.Error(), "TOP_SECRET") {
 		t.Fatalf("decryptIdentityBytes leaked plaintext or succeeded: %v", err)
 	}
-	if _, err := probeStanzaTypes(secretPlain); err == nil || strings.Contains(err.Error(), "TOP_SECRET") {
+	if _, err = probeStanzaTypes(secretPlain); err == nil || strings.Contains(err.Error(), "TOP_SECRET") {
 		t.Fatalf("probeStanzaTypes leaked plaintext or succeeded: %v", err)
 	}
 
 	// Private key accidentally placed in .age-recipients must never be echoed.
 	privLine := id.String()
-	if _, err := parseRecipientsFile([]byte(privLine + "\n")); err == nil || strings.Contains(err.Error(), "AGE-SECRET-KEY") {
+	if _, err = parseRecipientsFile([]byte(privLine + "\n")); err == nil || strings.Contains(err.Error(), "AGE-SECRET-KEY") {
 		t.Fatalf("parseRecipientsFile leaked private key or succeeded: %v", err)
 	}
 
 	// Malformed age1pq1 line must not echo the raw recipient string.
 	badPQ := "age1pq1thisisnotvalidbech32secretmarker"
-	if _, err := parseRecipientsFile([]byte(badPQ + "\n")); err == nil || strings.Contains(err.Error(), "secretmarker") {
+	if _, err = parseRecipientsFile([]byte(badPQ + "\n")); err == nil || strings.Contains(err.Error(), "secretmarker") {
 		t.Fatalf("parseRecipientsFile leaked raw input or succeeded: %v", err)
 	}
 
 	// Malformed private identity line must not echo the raw identity string.
 	badID := "AGE-SECRET-KEY-PQ-1CORRUPTMARKER12345"
-	if _, err := parsePQIdentities([]byte(badID + "\n")); err == nil || strings.Contains(err.Error(), "CORRUPTMARKER") {
+	if _, err = parsePQIdentities([]byte(badID + "\n")); err == nil || strings.Contains(err.Error(), "CORRUPTMARKER") {
 		t.Fatalf("parsePQIdentities leaked raw input or succeeded: %v", err)
 	}
 }
@@ -149,7 +150,7 @@ func TestParseRecipientsFileStrict(t *testing.T) {
 		"bare CR":        id1.Recipient().String() + "\rfoo\n",
 	}
 	for name, content := range badCases {
-		if _, err := parseRecipientsFile([]byte(content)); err == nil {
+		if _, parseErr := parseRecipientsFile([]byte(content)); parseErr == nil {
 			t.Errorf("case %q: expected error, got nil", name)
 		}
 	}
@@ -178,24 +179,24 @@ func TestParsePQIdentitiesAndExactMatch(t *testing.T) {
 	}
 
 	// Only classic identity -> fail.
-	if _, err := parsePQIdentities([]byte(sampleClassicIdentity + "\n")); err == nil {
+	if _, err = parsePQIdentities([]byte(sampleClassicIdentity + "\n")); err == nil {
 		t.Fatal("expected failure when zero PQ identities exist")
 	}
 
 	// Exact recipient set check.
-	if err := verifyExactRecipients(
+	if err = verifyExactRecipients(
 		[]*age.HybridRecipient{pq1.Recipient(), pq2.Recipient()},
 		[]*age.HybridRecipient{pq2.Recipient(), pq1.Recipient()},
 	); err != nil {
 		t.Fatalf("matching sets should pass: %v", err)
 	}
-	if err := verifyExactRecipients(
+	if err = verifyExactRecipients(
 		[]*age.HybridRecipient{pq1.Recipient(), pq2.Recipient()},
 		[]*age.HybridRecipient{pq1.Recipient()},
 	); err == nil || !strings.Contains(err.Error(), "unexpected") {
 		t.Fatalf("extra recipient should fail clearly: %v", err)
 	}
-	if err := verifyExactRecipients(
+	if err = verifyExactRecipients(
 		[]*age.HybridRecipient{pq1.Recipient()},
 		[]*age.HybridRecipient{pq1.Recipient(), pq2.Recipient()},
 	); err == nil || !strings.Contains(err.Error(), "missing") {
@@ -212,28 +213,28 @@ func TestScryptWorkFactorCapAndNonScryptProbe(t *testing.T) {
 
 	// Factor 18 (gopass default) and factor 19 (bpass default) both decrypt cleanly.
 	for _, wf := range []int{18, scryptWorkFactor} {
-		ct, err := encryptIdentity([]*age.HybridIdentity{id}, []byte("test-passphrase"), wf)
-		if err != nil {
-			t.Fatalf("encryptIdentity(wf=%d): %v", wf, err)
+		ct, encErr := encryptIdentity([]*age.HybridIdentity{id}, []byte("test-passphrase"), wf)
+		if encErr != nil {
+			t.Fatalf("encryptIdentity(wf=%d): %v", wf, encErr)
 		}
-		stanzas, err := probeStanzaTypes(ct)
-		if err != nil || !slices.Equal(stanzas, []string{"scrypt"}) {
-			t.Fatalf("probeStanzaTypes(wf=%d) = (%v, %v)", wf, stanzas, err)
+		stanzas, probeErr := probeStanzaTypes(ct)
+		if probeErr != nil || !slices.Equal(stanzas, []string{"scrypt"}) {
+			t.Fatalf("probeStanzaTypes(wf=%d) = (%v, %v)", wf, stanzas, probeErr)
 		}
-		pt, err := decryptIdentityBytes(ct, []byte("test-passphrase"))
-		if err != nil {
-			t.Fatalf("decryptIdentityBytes(wf=%d): %v", wf, err)
+		pt, decErr := decryptIdentityBytes(ct, []byte("test-passphrase"))
+		if decErr != nil {
+			t.Fatalf("decryptIdentityBytes(wf=%d): %v", wf, decErr)
 		}
-		parsed, err := parsePQIdentities(pt)
-		if err != nil || len(parsed) != 1 || parsed[0].Recipient().String() != id.Recipient().String() {
-			t.Fatalf("round-trip identity mismatch (wf=%d): %v", wf, err)
+		parsed, parseErr := parsePQIdentities(pt)
+		if parseErr != nil || len(parsed) != 1 || parsed[0].Recipient().String() != id.Recipient().String() {
+			t.Fatalf("round-trip identity mismatch (wf=%d): %v", wf, parseErr)
 		}
 	}
 
 	// Crafted header with work factor 22 (> scryptMaxWorkFactor=20) must be rejected
 	// immediately without running scrypt (zero OOM risk).
 	crafted := []byte("age-encryption.org/v1\n-> scrypt AAAAAAAAAAAAAAAAAAAAAA 22\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
-	if _, err := decryptIdentityBytes(crafted, []byte("pw")); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+	if _, err = decryptIdentityBytes(crafted, []byte("pw")); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
 		t.Fatalf("expected work-factor cap error for factor 22, got: %v", err)
 	}
 

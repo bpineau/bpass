@@ -33,7 +33,7 @@ Hard constraints:
 - **PQ hybrid only**: only accept `age.HybridIdentity` (`AGE-SECRET-KEY-PQ-1...`) and `age.HybridRecipient` (`age1pq1...`). Never silently accept classic X25519, SSH keys, or plugins.
 - **`.age-recipients` syntax**: root `.age-recipients` must contain bare `age1pq1...` lines (no inline `#` comments; `gopass` and `age -R` diverge on comments) and must match the exact set of local identity public keys. Refuse subdirectory `.age-recipients`.
 - **Error scrubbing and memory hygiene**: never include decrypted plaintext, passphrases, or raw identity/key bytes in error messages or logs; `clear(...)` sensitive byte slices after use. Keep `scryptWorkFactor = 19` for `init` and `scryptMaxWorkFactor = 20` on decrypt (so scrypt-18 identities from `gopass`/`age -p` work while DoS work factors are rejected).
-- **Round-trip decrypt check on `edit`**: in `cmdEdit`, after encrypting `newCT`, decrypt `newCT` with **each** local identity individually and verify `bytes.Equal(verified, edited)` BEFORE calling `writeFileAtomic`. Only clear `ids = nil` after this check succeeds; on any failure, route through `preserveErr` without touching the existing `.age` file.
+- **Round-trip decrypt check on `edit`**: in `cmdEdit`, after encrypting `newCT`, decrypt `newCT` with **each** local identity individually and verify `bytes.Equal(verified, edited)` BEFORE calling `writeFileAtomic`. Only `clear(ids)` after this check succeeds; on any failure, route through `preserveErr` without touching the existing `.age` file.
 - **Never overwrite identity on `init`**: check existence before prompting and again before writing; tighten existing store directory permissions to `0o700` so `.git/` is never left world-readable.
 
 ### Git Isolation, EOL Corruption, and Scoped Commits
@@ -69,26 +69,15 @@ Hard constraints:
 ## Testing and Verification
 
 ### Standard Verification Gate
-Run all of these before committing:
-
-```sh
-test -z "$(gofmt -l .)"
-go test -race -timeout 5m ./...
-go vet ./...
-GOOS=linux go vet ./...
-GOOS=freebsd go vet ./...
-GOOS=openbsd go vet ./...
-GOOS=linux GOARCH=amd64 go build -o /tmp/bpass-linux . && rm -f /tmp/bpass-linux
-staticcheck ./...
-govulncheck ./...
-go mod tidy -diff
-```
-
-Check plain ASCII punctuation across repo files (must output nothing):
-
-```sh
-LC_ALL=C grep -rn "[^ -~$(printf '\t')]" *.go README.md AGENTS.md LICENSE go.mod
-```
+Run `make check` before every commit. It enforces:
+- `make fmt`: `gofmt -l .` must be empty.
+- `make ascii`: plain ASCII punctuation across all repo files (`*.go`, `README.md`, `AGENTS.md`, `LICENSE`, `go.mod`, `Makefile`, `.golangci.yml`, `.gitignore`).
+- `make mod`: `go mod tidy -diff`.
+- `make vet`: `go vet ./...` across `darwin`, `linux`, `freebsd`, and `openbsd`.
+- `make lint`: `golangci-lint run ./...` (host + `GOOS=linux`, configured via `.golangci.yml` with `govet` `enable-all` including strict `shadow`, `unusedwrite`, `nilness`, plus `modernize`, `staticcheck`, `errorlint`, `gocritic`, `predeclared`, `unparam`, `ineffassign`, etc.), standalone `staticcheck ./...` (host + `GOOS=linux`), and `gopls check -severity=hint *.go` (must produce zero diagnostics).
+- `make vuln`: `govulncheck ./...`.
+- `make test`: `go test -race -timeout 5m ./...`.
+- `make build-check`: host build plus `GOOS=linux GOARCH=amd64` cross-build (without leaving build artifacts in the working tree).
 
 ### Subtle Testing Traps
 - **Silent interop skips**: `TestInteropAgeV140` and `TestInteropGopass` skip silently when `age` v1.4.x or `gopass` is not in `PATH`. Pass `BPASS_TEST_AGE_BIN` and `BPASS_TEST_GOPASS_BIN` whenever changing crypto, paths, `.age-recipients`, `.gitattributes`, or Git behavior, and explicitly report whether interop tests ran or were skipped.

@@ -22,7 +22,7 @@ type secretTemp struct {
 	ramBacked bool
 }
 
-func resolveTempBase(getenv func(string) string) (dir string, ramBacked bool, err error) {
+func resolveTempBase(getenv func(string) string) (string, bool, error) {
 	if override := getenv("BPASS_TMPDIR"); override != "" {
 		abs, err := filepath.Abs(override)
 		if err != nil {
@@ -32,7 +32,7 @@ func resolveTempBase(getenv func(string) string) (dir string, ramBacked bool, er
 		if err != nil || !fi.IsDir() {
 			return "", false, fmt.Errorf("BPASS_TMPDIR %s is not an accessible directory", abs)
 		}
-		if err := unix.Access(abs, unix.W_OK); err != nil {
+		if err = unix.Access(abs, unix.W_OK); err != nil {
 			return "", false, fmt.Errorf("BPASS_TMPDIR %s is not writable", abs)
 		}
 		return abs, isTmpfs(abs), nil
@@ -69,14 +69,14 @@ func newSecretTemp(base string, ramBacked bool, initial []byte, stderr io.Writer
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	if len(initial) > 0 {
-		if _, err := f.Write(initial); err != nil {
+		if _, err = f.Write(initial); err != nil {
 			_ = f.Close()
 			t := &secretTemp{dir: dir, path: absPath, ramBacked: ramBacked}
 			_ = t.remove()
 			return nil, fmt.Errorf("failed to write temp file: %w", err)
 		}
 	}
-	if err := f.Close(); err != nil {
+	if err = f.Close(); err != nil {
 		t := &secretTemp{dir: dir, path: absPath, ramBacked: ramBacked}
 		_ = t.remove()
 		return nil, fmt.Errorf("failed to close temp file: %w", err)
@@ -128,7 +128,7 @@ func zeroFile(path string) {
 	remaining := fi.Size()
 	for remaining > 0 {
 		n := min(remaining, int64(len(zeros)))
-		if _, err := f.Write(zeros[:n]); err != nil {
+		if _, writeErr := f.Write(zeros[:n]); writeErr != nil {
 			break
 		}
 		remaining -= n
@@ -170,15 +170,15 @@ func scanLeftoverTempDirs(getenv func(string) string, stderr io.Writer) {
 			continue
 		}
 		fullPath := filepath.Join(base, e.Name())
-		fi, err := os.Lstat(fullPath)
-		if err != nil || !fi.IsDir() {
+		fi, statErr := os.Lstat(fullPath)
+		if statErr != nil || !fi.IsDir() {
 			continue
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok || st.Uid != myUID {
 			continue
 		}
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
+		if killErr := syscall.Kill(pid, 0); errors.Is(killErr, syscall.ESRCH) || errors.Is(killErr, syscall.EPERM) {
 			_, _ = fmt.Fprintf(stderr, "bpass: WARNING: leftover temporary directory from exited process (pid %d): %s\n", pid, fullPath)
 			_, _ = fmt.Fprintln(stderr, "bpass: WARNING: inspect for unrecovered edits and remove it manually when done.")
 		}

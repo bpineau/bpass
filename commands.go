@@ -53,89 +53,95 @@ func (a *app) cmdInit(args []string) error {
 		return err
 	}
 
-	if fi, err := os.Stat(storeDir); err == nil && !fi.IsDir() {
+	if fi, statErr := os.Stat(storeDir); statErr == nil && !fi.IsDir() {
 		return fmt.Errorf("store path %s exists and is not a directory", storeDir)
 	}
 	for _, marker := range []string{".age-recipients", ".git"} {
 		p := filepath.Join(storeDir, marker)
-		if _, err := os.Lstat(p); err == nil {
+		if _, statErr := os.Lstat(p); statErr == nil {
 			return fmt.Errorf("store is already initialized at %s (%s exists)", storeDir, marker)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
 	}
 
 	var recs []*age.HybridRecipient
 	createdIdentity := false
-	if _, err := os.Lstat(idFile); errors.Is(err, os.ErrNotExist) {
-		pw, err := a.promptNewPassphrase()
+	_, idStatErr := os.Lstat(idFile)
+	switch {
+	case errors.Is(idStatErr, os.ErrNotExist):
+		var pw []byte
+		pw, err = a.promptNewPassphrase()
 		if err != nil {
 			return err
 		}
 		defer clear(pw)
 
-		id, err := age.GenerateHybridIdentity()
+		var id *age.HybridIdentity
+		id, err = age.GenerateHybridIdentity()
 		if err != nil {
 			return fmt.Errorf("failed to generate post-quantum identity: %w", err)
 		}
-		ct, err := encryptIdentity([]*age.HybridIdentity{id}, pw, a.scryptWork)
+		var ct []byte
+		ct, err = encryptIdentity([]*age.HybridIdentity{id}, pw, a.scryptWork)
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(idFile), 0o700); err != nil {
+		if err = os.MkdirAll(filepath.Dir(idFile), 0o700); err != nil {
 			return fmt.Errorf("failed to create identity directory: %w", err)
 		}
-		if _, err := os.Lstat(idFile); !errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(idFile); !errors.Is(statErr, os.ErrNotExist) {
 			return fmt.Errorf("identity file %s appeared while prompting; refusing to overwrite", idFile)
 		}
-		if err := writeFileAtomic(idFile, ct, 0o600); err != nil {
+		if err = writeFileAtomic(idFile, ct); err != nil {
 			return fmt.Errorf("failed to write identity file: %w", err)
 		}
 		createdIdentity = true
 		recs = []*age.HybridRecipient{id.Recipient()}
-	} else if err == nil {
-		ids, err := a.unlockIdentities(idFile)
+	case idStatErr == nil:
+		var ids []*age.HybridIdentity
+		ids, err = a.unlockIdentities(idFile)
 		if err != nil {
 			return err
 		}
 		for _, id := range ids {
 			recs = append(recs, id.Recipient())
 		}
-	} else {
-		return err
+	default:
+		return idStatErr
 	}
 
 	backupReminder := func() {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: IMPORTANT: back up your AGE-SECRET-KEY-PQ-1... key (or %s and its passphrase) offline.\n", idFile)
 		_, _ = fmt.Fprintln(a.stderr, "bpass: losing the identity or passphrase permanently loses access to all secrets.")
 	}
-	failAfterIdentity := func(err error) error {
+	failAfterIdentity := func(cause error) error {
 		if createdIdentity {
-			_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: new identity WAS created at %s, but store setup failed: %v\n", idFile, err)
+			_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: new identity WAS created at %s, but store setup failed: %v\n", idFile, cause)
 			backupReminder()
 			return errSilent
 		}
-		return err
+		return cause
 	}
 
-	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+	if err = os.MkdirAll(storeDir, 0o700); err != nil {
 		return failAfterIdentity(fmt.Errorf("failed to create store directory: %w", err))
 	}
-	if err := os.Chmod(storeDir, 0o700); err != nil {
+	if err = os.Chmod(storeDir, 0o700); err != nil {
 		return failAfterIdentity(fmt.Errorf("failed to restrict store directory permissions: %w", err))
 	}
 	recFile := filepath.Join(storeDir, ".age-recipients")
-	if err := writeFileAtomic(recFile, formatRecipientsFile(recs), 0o600); err != nil {
+	if err = writeFileAtomic(recFile, formatRecipientsFile(recs)); err != nil {
 		return failAfterIdentity(fmt.Errorf("failed to write .age-recipients: %w", err))
 	}
 
-	if err := gitInit(storeDir); err != nil {
+	if err = gitInit(storeDir); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but git init failed: %v\n", idFile, storeDir, err)
 		backupReminder()
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run 'git -C %q init', ensure '*.age binary' is in .gitattributes, configure user.name/user.email, and commit .age-recipients and .gitattributes.\n", storeDir)
 		return errSilent
 	}
-	if err := ensureAgeBinaryGitAttributes(storeDir); err != nil {
+	if err = ensureAgeBinaryGitAttributes(storeDir); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but writing .gitattributes failed: %v\n", idFile, storeDir, err)
 		backupReminder()
 		return errSilent
@@ -188,9 +194,9 @@ func (a *app) cmdLs(args []string) error {
 		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".age") {
 			return nil
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
 		}
 		name := strings.TrimSuffix(filepath.ToSlash(rel), ".age")
 		if prefix == "" || name == prefix || strings.HasPrefix(name, prefix+"/") {
@@ -204,7 +210,7 @@ func (a *app) cmdLs(args []string) error {
 
 	slices.Sort(names)
 	for _, n := range names {
-		if _, err := fmt.Fprintln(a.stdout, n); err != nil {
+		if _, err = fmt.Fprintln(a.stdout, n); err != nil {
 			return err
 		}
 	}
@@ -265,7 +271,7 @@ func (a *app) cmdEdit(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkStoreGitRoot(root); err != nil {
+	if err = checkStoreGitRoot(root); err != nil {
 		return err
 	}
 	idFile, err := a.identityFile()
@@ -276,10 +282,10 @@ func (a *app) cmdEdit(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkNoSubdirRecipients(root, name); err != nil {
+	if err = checkNoSubdirRecipients(root, name); err != nil {
 		return err
 	}
-	if err := checkAgeBinaryAttr(root, relPath); err != nil {
+	if err = checkAgeBinaryAttr(root, relPath); err != nil {
 		return err
 	}
 	if op := gitInProgressOp(root); op != "" {
@@ -306,7 +312,7 @@ func (a *app) cmdEdit(args []string) error {
 		return err
 	}
 
-	if st, err := gitStatusPorcelain(root); err == nil && st != "" {
+	if st, stErr := gitStatusPorcelain(root); stErr == nil && st != "" {
 		_, _ = fmt.Fprintln(a.stderr, "bpass: warning: store has pending git changes (run 'bpass git status')")
 	}
 
@@ -318,21 +324,22 @@ func (a *app) cmdEdit(args []string) error {
 	for i, id := range ids {
 		idRecs[i] = id.Recipient()
 	}
-	if err := verifyExactRecipients(fileRecs, idRecs); err != nil {
+	if err = verifyExactRecipients(fileRecs, idRecs); err != nil {
 		return err
 	}
 
 	var origCT, origPT []byte
 	origCT, err = readRegularNoFollow(absPath, maxCiphertextSize, false)
-	if err == nil {
+	switch {
+	case err == nil:
 		origPT, err = decryptSecret(origCT, ids)
 		if err != nil {
 			return err
 		}
 		defer clear(origPT)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	case !errors.Is(err, os.ErrNotExist):
 		return err
-	} else {
+	default:
 		origCT = nil
 	}
 
@@ -375,7 +382,7 @@ func (a *app) cmdEdit(args []string) error {
 			return preserveErr(fmt.Sprintf("editor terminated unexpectedly by signal %v", crashSig), editErr)
 		}
 		a.removeTempOrWarn(tmp)
-		return fmt.Errorf("editor exited with error (%v); edits discarded", editErr)
+		return fmt.Errorf("editor exited with error (%w); edits discarded", editErr)
 	}
 
 	edited, err := readRegularNoFollow(tmp.path, maxSecretSize, false)
@@ -394,10 +401,10 @@ func (a *app) cmdEdit(args []string) error {
 		return nil
 	}
 
-	if _, _, err := resolveSecretPath(root, name); err != nil {
+	if _, _, err = resolveSecretPath(root, name); err != nil {
 		return preserveErr("secret path changed unsafely during edit", err)
 	}
-	if err := checkNoSubdirRecipients(root, name); err != nil {
+	if err = checkNoSubdirRecipients(root, name); err != nil {
 		return preserveErr("subdirectory recipients appeared during edit", err)
 	}
 	curRecData, err := readRegularNoFollow(recPath, maxCiphertextSize, false)
@@ -407,16 +414,16 @@ func (a *app) cmdEdit(args []string) error {
 	if op := gitInProgressOp(root); op != "" {
 		return preserveErr("git state changed during edit", fmt.Errorf("git %s in progress in store", op))
 	}
-	if err := checkAgeBinaryAttr(root, relPath); err != nil {
+	if err = checkAgeBinaryAttr(root, relPath); err != nil {
 		return preserveErr("git attributes changed during edit", err)
 	}
 	if origCT == nil {
-		if _, err := os.Lstat(absPath); !errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(absPath); !errors.Is(statErr, os.ErrNotExist) {
 			return preserveErr("concurrent modification detected", errors.New("secret was created while editing"))
 		}
 	} else {
-		curCT, err := readRegularNoFollow(absPath, maxCiphertextSize, false)
-		if err != nil || !bytes.Equal(curCT, origCT) {
+		curCT, curErr := readRegularNoFollow(absPath, maxCiphertextSize, false)
+		if curErr != nil || !bytes.Equal(curCT, origCT) {
 			return preserveErr("concurrent modification detected", errors.New("secret changed on disk while editing"))
 		}
 	}
@@ -430,9 +437,9 @@ func (a *app) cmdEdit(args []string) error {
 		return preserveErr("encryption failed", err)
 	}
 	for i, id := range ids {
-		verified, err := decryptSecret(newCT, []*age.HybridIdentity{id})
-		if err != nil {
-			return preserveErr(fmt.Sprintf("post-encryption self-check failed for identity #%d", i+1), err)
+		verified, decErr := decryptSecret(newCT, []*age.HybridIdentity{id})
+		if decErr != nil {
+			return preserveErr(fmt.Sprintf("post-encryption self-check failed for identity #%d", i+1), decErr)
 		}
 		ok := bytes.Equal(verified, edited)
 		clear(verified)
@@ -440,11 +447,11 @@ func (a *app) cmdEdit(args []string) error {
 			return preserveErr(fmt.Sprintf("post-encryption self-check mismatch for identity #%d", i+1), errors.New("decrypted bytes differ from edited plaintext"))
 		}
 	}
-	ids = nil
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+	clear(ids)
+	if err = os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return preserveErr("failed to create secret directory", err)
 	}
-	if err := writeFileAtomic(absPath, newCT, 0o600); err != nil {
+	if err = writeFileAtomic(absPath, newCT); err != nil {
 		return preserveErr("failed to save encrypted secret", err)
 	}
 
@@ -469,20 +476,20 @@ func (a *app) cmdRm(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkStoreGitRoot(root); err != nil {
+	if err = checkStoreGitRoot(root); err != nil {
 		return err
 	}
 	absPath, relPath, err := resolveSecretPath(root, name)
 	if err != nil {
 		return err
 	}
-	if _, err := checkNoSymlinkFile(absPath); err != nil {
+	if err = checkNoSymlinkFile(absPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("secret %q not found", name)
 		}
 		return err
 	}
-	if err := checkAgeBinaryAttr(root, relPath); err != nil {
+	if err = checkAgeBinaryAttr(root, relPath); err != nil {
 		return err
 	}
 	if op := gitInProgressOp(root); op != "" {
@@ -506,11 +513,11 @@ func (a *app) cmdRm(args []string) error {
 	if !blobMatches {
 		return fmt.Errorf("refusing to remove %s: committed git blob does not match on-disk file (possible EOL conversion; if bpass show %q succeeds, run bpass git add --renormalize -- %q and commit before removing)", name, name, relPath)
 	}
-	if st, err := gitStatusPorcelain(root); err == nil && st != "" {
+	if st, stErr := gitStatusPorcelain(root); stErr == nil && st != "" {
 		_, _ = fmt.Fprintln(a.stderr, "bpass: warning: store has unrelated pending git changes")
 	}
 
-	if err := os.Remove(absPath); err != nil {
+	if err = os.Remove(absPath); err != nil {
 		return err
 	}
 	pruneEmptyDirs(root, absPath)
@@ -537,7 +544,7 @@ func (a *app) cmdMv(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkStoreGitRoot(root); err != nil {
+	if err = checkStoreGitRoot(root); err != nil {
 		return err
 	}
 	oldAbs, oldRel, err := resolveSecretPath(root, oldName)
@@ -548,44 +555,44 @@ func (a *app) cmdMv(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkNoSubdirRecipients(root, oldName); err != nil {
+	if err = checkNoSubdirRecipients(root, oldName); err != nil {
 		return err
 	}
-	if err := checkNoSubdirRecipients(root, newName); err != nil {
+	if err = checkNoSubdirRecipients(root, newName); err != nil {
 		return err
 	}
-	if err := checkAgeBinaryAttr(root, oldRel); err != nil {
+	if err = checkAgeBinaryAttr(root, oldRel); err != nil {
 		return err
 	}
-	if err := checkAgeBinaryAttr(root, newRel); err != nil {
+	if err = checkAgeBinaryAttr(root, newRel); err != nil {
 		return err
 	}
 	if op := gitInProgressOp(root); op != "" {
 		return fmt.Errorf("git %s in progress in store; resolve it before moving", op)
 	}
 
-	if _, err := checkNoSymlinkFile(oldAbs); err != nil {
+	if err = checkNoSymlinkFile(oldAbs); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("secret %q not found", oldName)
 		}
 		return err
 	}
-	if _, err := os.Lstat(newAbs); err == nil {
+	if _, statErr := os.Lstat(newAbs); statErr == nil {
 		return fmt.Errorf("destination secret %s already exists", newName)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
 	}
-	if st, err := gitStatusPorcelain(root); err == nil && st != "" {
+	if st, stErr := gitStatusPorcelain(root); stErr == nil && st != "" {
 		_, _ = fmt.Fprintln(a.stderr, "bpass: warning: store has pending git changes")
 	}
 
 	inIndex := gitInIndex(root, oldRel)
 	inHEAD := gitInHEAD(root, oldRel)
 
-	if err := os.MkdirAll(filepath.Dir(newAbs), 0o700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(newAbs), 0o700); err != nil {
 		return err
 	}
-	if err := os.Rename(oldAbs, newAbs); err != nil {
+	if err = os.Rename(oldAbs, newAbs); err != nil {
 		return err
 	}
 	pruneEmptyDirs(root, oldAbs)
@@ -615,7 +622,7 @@ func (a *app) cmdGit(args []string) int {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: %v\n", err)
 		return 1
 	}
-	if err := checkStoreGitRoot(root); err != nil {
+	if err = checkStoreGitRoot(root); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: %v\n", err)
 		return 1
 	}

@@ -37,8 +37,7 @@ func probeStanzaTypes(ciphertext []byte) ([]string, error) {
 		return nil, errInvalidAgeFile
 	}
 	_, err := age.Decrypt(bytes.NewReader(ciphertext), probeIdentity{})
-	var noMatch *age.NoIdentityMatchError
-	if errors.As(err, &noMatch) {
+	if noMatch, ok := errors.AsType[*age.NoIdentityMatchError](err); ok {
 		return noMatch.StanzaTypes, nil
 	}
 	return nil, errInvalidAgeFile
@@ -50,11 +49,11 @@ func encryptBytes(plaintext []byte, recs ...age.Recipient) ([]byte, error) {
 	if err != nil {
 		return nil, errors.New("encryption failed")
 	}
-	if _, err := wc.Write(plaintext); err != nil {
+	if _, err = wc.Write(plaintext); err != nil {
 		_ = wc.Close()
 		return nil, errors.New("encryption failed")
 	}
-	if err := wc.Close(); err != nil {
+	if err = wc.Close(); err != nil {
 		return nil, errors.New("encryption failed")
 	}
 	return buf.Bytes(), nil
@@ -97,8 +96,7 @@ func decryptIdentityBytes(ciphertext, passphrase []byte) ([]byte, error) {
 
 	r, err := age.Decrypt(bytes.NewReader(ciphertext), id)
 	if err != nil {
-		var noMatch *age.NoIdentityMatchError
-		if errors.As(err, &noMatch) {
+		if noMatch, ok := errors.AsType[*age.NoIdentityMatchError](err); ok {
 			return nil, noMatch
 		}
 		if strings.Contains(err.Error(), "scrypt work factor too large") {
@@ -274,8 +272,7 @@ func decryptSecret(ciphertext []byte, ids []*age.HybridIdentity) ([]byte, error)
 	}
 	r, err := age.Decrypt(bytes.NewReader(ciphertext), ageIDs...)
 	if err != nil {
-		var noMatch *age.NoIdentityMatchError
-		if errors.As(err, &noMatch) {
+		if _, ok := errors.AsType[*age.NoIdentityMatchError](err); ok {
 			return nil, errNoMatchingIdentity
 		}
 		return nil, errInvalidAgeFile
