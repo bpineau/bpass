@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode"
 )
 
@@ -112,8 +113,8 @@ func validateSecretName(name string) error {
 		return fmt.Errorf("invalid secret name %q: must not contain backslashes", name)
 	}
 	for _, r := range name {
-		if unicode.IsControl(r) {
-			return fmt.Errorf("invalid secret name %q: must not contain control characters", name)
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return fmt.Errorf("invalid secret name %q: must not contain control or formatting characters", name)
 		}
 	}
 	if strings.Contains(name, "//") {
@@ -224,7 +225,7 @@ func resolveSecretPath(storeDir, name string) (absPath, relPath string, err erro
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return "", "", fmt.Errorf("refusing symlink in secret path: %s", part)
 		}
-		if err := checkExactCase(filepath.Dir(cur), part); err != nil {
+		if err := checkExactCase(filepath.Dir(cur), part, fi); err != nil {
 			return "", "", fmt.Errorf("invalid secret name %q: %w", name, err)
 		}
 		if i < len(parts)-1 && !fi.IsDir() {
@@ -246,7 +247,7 @@ func resolveSecretPath(storeDir, name string) (absPath, relPath string, err erro
 	return target, relPath, nil
 }
 
-func checkExactCase(parentDir, wantName string) error {
+func checkExactCase(parentDir, wantName string, fi os.FileInfo) error {
 	entries, err := os.ReadDir(parentDir)
 	if err != nil {
 		return err
@@ -261,7 +262,12 @@ func checkExactCase(parentDir, wantName string) error {
 			return fmt.Errorf("path component %q differs only in case from existing %q", wantName, e.Name())
 		}
 	}
-	return nil
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && os.SameFile(fi, info) {
+			return fmt.Errorf("path component %q aliases existing %q (Unicode normalization or case mismatch)", wantName, e.Name())
+		}
+	}
+	return fmt.Errorf("path component %q does not match exact on-disk name", wantName)
 }
 
 func checkNoSubdirRecipients(storeDir, name string) error {
@@ -301,12 +307,26 @@ func checkNoSymlinkFile(path string) (os.FileInfo, error) {
 	return fi, nil
 }
 
-func readFileLimited(path string, limit int64) ([]byte, error) {
-	f, err := os.Open(path)
+func readRegularNoFollow(path string, limit int64, requirePrivate bool) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK) {
+			return nil, fmt.Errorf("refusing symlink: %s", path)
+		}
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", path)
+	}
+	if requirePrivate && fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("file %s has overly permissive mode %04o (expected 0600)", path, fi.Mode().Perm())
+	}
 	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		clear(buf)

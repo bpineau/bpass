@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"filippo.io/age"
@@ -254,8 +255,8 @@ func TestCheckIdentityFilePermissions(t *testing.T) {
 	if err := os.WriteFile(good, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkIdentityFile(good); err != nil {
-		t.Fatalf("0600 file should pass: %v", err)
+	if data, err := readRegularNoFollow(good, maxCiphertextSize, true); err != nil || string(data) != "x" {
+		t.Fatalf("0600 file should pass: data=%q err=%v", string(data), err)
 	}
 
 	for _, mode := range []os.FileMode{0o640, 0o644, 0o604} {
@@ -267,7 +268,7 @@ func TestCheckIdentityFilePermissions(t *testing.T) {
 		if err := os.Chmod(p, mode); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkIdentityFile(p); err == nil {
+		if _, err := readRegularNoFollow(p, maxCiphertextSize, true); err == nil {
 			t.Errorf("mode %04o should be rejected", mode)
 		}
 	}
@@ -276,7 +277,16 @@ func TestCheckIdentityFilePermissions(t *testing.T) {
 	if err := os.Symlink(good, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkIdentityFile(link); err == nil {
+	if _, err := readRegularNoFollow(link, maxCiphertextSize, true); err == nil {
 		t.Fatal("symlink identity file should be rejected")
+	}
+
+	// FIFO must be rejected immediately without blocking.
+	fifo := filepath.Join(dir, "id-fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRegularNoFollow(fifo, maxCiphertextSize, true); err == nil {
+		t.Fatal("FIFO identity file should be rejected")
 	}
 }

@@ -44,17 +44,6 @@ func probeStanzaTypes(ciphertext []byte) ([]string, error) {
 	return nil, errInvalidAgeFile
 }
 
-func checkIdentityFile(path string) error {
-	fi, err := checkNoSymlinkFile(path)
-	if err != nil {
-		return fmt.Errorf("invalid identity file: %w", err)
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("identity file %s has overly permissive mode %04o (expected 0600)", path, fi.Mode().Perm())
-	}
-	return nil
-}
-
 func encryptBytes(plaintext []byte, recs ...age.Recipient) ([]byte, error) {
 	var buf bytes.Buffer
 	wc, err := age.Encrypt(&buf, recs...)

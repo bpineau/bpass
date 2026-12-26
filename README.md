@@ -36,7 +36,7 @@ go install github.com/bpineau/bpass@latest
 
 ## Editor Hardening and Signals
 
-When the editor binary resolves (via `LookPath` + `EvalSymlinks` and a `--version` check) to Vim or Neovim (`nvim`, `neovim`, `vi`, `vim`, `gvim`, `mvim`, `vim.*`), `bpass` prepends:
+When the editor binary resolves (via `LookPath` + `EvalSymlinks` and a `--version` check) to Vim or Neovim (`nvim`, `neovim`, `nvim.*`, `vi`, `vim`, `vimx`, `gvim`, `mvim`, `vim.*`), `bpass` prepends:
 
 ```text
 -n -i NONE --cmd "<disable swap/backup/modeline/undo/shada-or-viminfo>" -c "<same>"
@@ -45,10 +45,10 @@ When the editor binary resolves (via `LookPath` + `EvalSymlinks` and a `--versio
 (`vim` variants also receive `-f` so GUI builds such as `gvim`, `mvim`, or `vim -g` stay in the foreground instead of forking.)
 
 Important notes:
-- These flags do **not** prevent Neovim/Vim plugins (LSPs, AI assistants, fuzzy pickers) from reading open buffers. Prefer `BPASS_EDITOR="nvim --clean"` or `BPASS_EDITOR="nvim -u $HOME/.config/nvim/secrets.lua"`.
+- These flags do **not** prevent Neovim/Vim plugins (LSPs, AI assistants, fuzzy pickers) from reading open buffers, nor prevent an `init.vim`/`.vimrc` that explicitly sets `modeline` from running a file modeline on load. Prefer `BPASS_EDITOR="nvim --clean"` or `BPASS_EDITOR="nvim -u $HOME/.config/nvim/secrets.lua"`.
 - In quoted strings, expand `$HOME` in your shell rather than embedding a literal `~`.
 - If the first word of your editor command is not recognized as Vim/Neovim (for example `env ... nvim`, `nano`, or a wrapper script), `bpass` prints a notice on `stderr` and adds no hardening flags. Any custom editor or wrapper script must block in the foreground until closed (for example `code --wait`).
-- On `SIGHUP` or `SIGTERM` during `edit` (such as an SSH disconnect), `bpass` waits for the editor to exit and saves/commits changes only if they were already written to the temporary file (for example via `:w`). If the editor crashes via a signal (such as `SIGKILL` or `SIGSEGV`) after `:w`, `bpass` preserves the modified temporary file and prints its recovery path instead of deleting it (note: if Neovim alone is killed with `SIGTERM`, it exits with status 1, which is indistinguishable from `:cq` and discards edits; a terminal hangup or `SIGTERM` sent to `bpass` saves `:w` edits). If a crash or `SIGKILL` leaves a `bpass-<pid>-*` directory behind, subsequent `bpass` commands warn on `stderr` with the exact recovery path.
+- On `SIGHUP`, `SIGTERM`, or `SIGQUIT` during `edit` (such as an SSH disconnect or `Ctrl-\`), `bpass` waits for the editor to exit and saves/commits changes only if they were already written to the temporary file (for example via `:w`). If the editor crashes via another signal (such as `SIGKILL` or `SIGSEGV`) after `:w`, `bpass` preserves the modified temporary file and prints its recovery path instead of deleting it (note: if Neovim alone is killed with `SIGTERM`, it exits with status 1, which is indistinguishable from `:cq` and discards edits; a terminal hangup or `SIGTERM` sent to `bpass` saves `:w` edits). If a crash or `SIGKILL` leaves a `bpass-<pid>-*` directory behind, subsequent `bpass` commands warn on `stderr` with the exact recovery path.
 
 ## Interoperability (`gopass`, `passage`, `age` v1.4.0)
 
@@ -74,10 +74,10 @@ Important notes:
 - **Post-quantum hybrid only**: `bpass` only generates, parses, and encrypts to `mlkem768x25519` (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`) keys. Classic X25519, SSH, and `age` plugins are never used.
 - **Exact `.age-recipients` match**: before saving on `edit`, `bpass` requires root `.age-recipients` to match the exact set of post-quantum public keys in the local identity file (single-user store; blocks silent third-party recipient injection). Subdirectory `.age-recipients` files are not supported and are refused on `edit` and `mv`.
 - **No custom inner envelope**: to stay compatible with `gopass`, `passage`, and raw `age -d`, `bpass` stores raw UTF-8 plaintext inside standard `age` v1 files. As a consequence, plaintext byte length is visible (`age-inspect`), the symmetric `fileKey` is 128-bit (`age` v1 format), and protection against file-swapping, forgery, or Git rollback relies on single-user store integrity (no commit-signature or rollback-pin verification in v1).
-- **Git work-tree and case safety**: `edit`, `rm`, `mv`, and `git` require the store directory to be a Git work-tree root (so mutations never commit into a parent repository). In addition, `edit`, `rm`, and `mv` refuse while a Git merge, cherry-pick, revert, or rebase is in progress (use `bpass git` to inspect or resolve it). On case-insensitive filesystems, secret names differing only in letter case from an existing entry are refused.
+- **Git work-tree and case safety**: `edit`, `rm`, `mv`, and `git` require the store directory to be a Git work-tree root (so mutations never commit into a parent repository). In addition, `edit`, `rm`, and `mv` refuse while a Git merge, cherry-pick, revert, or rebase is in progress (use `bpass git` to inspect or resolve it). On case-insensitive or normalization-insensitive filesystems, secret names differing only in letter case or Unicode normalization (NFC/NFD) from an existing entry are refused.
 - **Deletion**: `bpass rm` commits a file removal; it does **not** scrub Git history or backups.
 - **Temporary files**: Linux uses `/dev/shm` (`tmpfs`), which avoids normal disk writes, but `tmpfs` pages can still be swapped out if the host has unencrypted swap enabled.
-- **Core dumps**: `bpass` sets `RLIMIT_CORE = 0` at startup on Unix, which disables traditional core dumps but does not by itself guarantee immunity against system crash reporters (such as `apport`).
+- **Core dumps and process tracing**: `bpass` sets `RLIMIT_CORE = 0` at startup on Unix and also sets `PR_SET_DUMPABLE = 0` on Linux (skipping kernel core dumps even when `core_pattern` pipes to crash handlers like `apport` or `systemd-coredump`, and blocking same-UID `ptrace`/`/proc/<pid>/mem` reads while `bpass` runs). This protects `bpass` only: the editor is a separate process that also holds the plaintext, inherits `RLIMIT_CORE = 0` (ignored when `core_pattern` pipes to a program), and does not inherit `PR_SET_DUMPABLE`.
 
 ## Operational Recipes
 

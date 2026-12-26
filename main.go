@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -39,13 +38,8 @@ func defaultApp() *app {
 	return a
 }
 
-func disableCoreDumps() {
-	var rl unix.Rlimit
-	_ = unix.Setrlimit(unix.RLIMIT_CORE, &rl)
-}
-
 func main() {
-	disableCoreDumps()
+	hardenProcess()
 	os.Exit(defaultApp().run(os.Args[1:]))
 }
 

@@ -108,12 +108,9 @@ func (a *app) promptNewPassphrase() ([]byte, error) {
 }
 
 func (a *app) unlockIdentities(identityPath string) ([]*age.HybridIdentity, error) {
-	if err := checkIdentityFile(identityPath); err != nil {
-		return nil, err
-	}
-	ct, err := readFileLimited(identityPath, maxCiphertextSize)
+	ct, err := readRegularNoFollow(identityPath, maxCiphertextSize, true)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read identity file: %w", err)
+		return nil, fmt.Errorf("invalid identity file: %w", err)
 	}
 
 	stanzas, err := probeStanzaTypes(ct)

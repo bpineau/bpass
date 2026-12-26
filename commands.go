@@ -66,6 +66,7 @@ func (a *app) cmdInit(args []string) error {
 	}
 
 	var recs []*age.HybridRecipient
+	createdIdentity := false
 	if _, err := os.Lstat(idFile); errors.Is(err, os.ErrNotExist) {
 		pw, err := a.promptNewPassphrase()
 		if err != nil {
@@ -90,6 +91,7 @@ func (a *app) cmdInit(args []string) error {
 		if err := writeFileAtomic(idFile, ct, 0o600); err != nil {
 			return fmt.Errorf("failed to write identity file: %w", err)
 		}
+		createdIdentity = true
 		recs = []*age.HybridRecipient{id.Recipient()}
 	} else if err == nil {
 		ids, err := a.unlockIdentities(idFile)
@@ -103,22 +105,34 @@ func (a *app) cmdInit(args []string) error {
 		return err
 	}
 
-	if err := os.MkdirAll(storeDir, 0o700); err != nil {
-		return fmt.Errorf("failed to create store directory: %w", err)
-	}
-	recFile := filepath.Join(storeDir, ".age-recipients")
-	if err := writeFileAtomic(recFile, formatRecipientsFile(recs), 0o600); err != nil {
-		return fmt.Errorf("failed to write .age-recipients: %w", err)
-	}
 	backupReminder := func() {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: IMPORTANT: back up your AGE-SECRET-KEY-PQ-1... key (or %s and its passphrase) offline.\n", idFile)
 		_, _ = fmt.Fprintln(a.stderr, "bpass: losing the identity or passphrase permanently loses access to all secrets.")
+	}
+	failAfterIdentity := func(err error) error {
+		if createdIdentity {
+			_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: new identity WAS created at %s, but store setup failed: %v\n", idFile, err)
+			backupReminder()
+			return errSilent
+		}
+		return err
+	}
+
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		return failAfterIdentity(fmt.Errorf("failed to create store directory: %w", err))
+	}
+	if err := os.Chmod(storeDir, 0o700); err != nil {
+		return failAfterIdentity(fmt.Errorf("failed to restrict store directory permissions: %w", err))
+	}
+	recFile := filepath.Join(storeDir, ".age-recipients")
+	if err := writeFileAtomic(recFile, formatRecipientsFile(recs), 0o600); err != nil {
+		return failAfterIdentity(fmt.Errorf("failed to write .age-recipients: %w", err))
 	}
 
 	if err := gitInit(storeDir); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but git init failed: %v\n", idFile, storeDir, err)
 		backupReminder()
-		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run 'git -C %s init', configure user.name/user.email, and commit .age-recipients.\n", storeDir)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run 'git -C %q init', configure user.name/user.email, and commit .age-recipients.\n", storeDir)
 		return errSilent
 	}
 	sha, err := gitCommitPaths(storeDir, "Initialize bpass store", []string{".age-recipients"}, []string{".age-recipients"})
@@ -166,10 +180,7 @@ func (a *app) cmdLs(args []string) error {
 			}
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".age") {
+		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".age") {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
@@ -211,14 +222,11 @@ func (a *app) cmdShow(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := checkNoSymlinkFile(absPath); err != nil {
+	ct, err := readRegularNoFollow(absPath, maxCiphertextSize, false)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("secret %q not found", args[0])
 		}
-		return err
-	}
-	ct, err := readFileLimited(absPath, maxCiphertextSize)
-	if err != nil {
 		return err
 	}
 	if !bytes.HasPrefix(ct, []byte(ageHeaderPrefix)) {
@@ -281,12 +289,9 @@ func (a *app) cmdEdit(args []string) error {
 	}
 
 	recPath := filepath.Join(root, ".age-recipients")
-	if _, err := checkNoSymlinkFile(recPath); err != nil {
-		return fmt.Errorf("missing or invalid .age-recipients: %w", err)
-	}
-	recData, err := readFileLimited(recPath, maxCiphertextSize)
+	recData, err := readRegularNoFollow(recPath, maxCiphertextSize, false)
 	if err != nil {
-		return fmt.Errorf("failed to read .age-recipients: %w", err)
+		return fmt.Errorf("missing or invalid .age-recipients: %w", err)
 	}
 	fileRecs, err := parseRecipientsFile(recData)
 	if err != nil {
@@ -310,14 +315,8 @@ func (a *app) cmdEdit(args []string) error {
 	}
 
 	var origCT, origPT []byte
-	if _, err := os.Lstat(absPath); err == nil {
-		if _, err := checkNoSymlinkFile(absPath); err != nil {
-			return err
-		}
-		origCT, err = readFileLimited(absPath, maxCiphertextSize)
-		if err != nil {
-			return err
-		}
+	origCT, err = readRegularNoFollow(absPath, maxCiphertextSize, false)
+	if err == nil {
 		origPT, err = decryptSecret(origCT, ids)
 		if err != nil {
 			return err
@@ -325,7 +324,11 @@ func (a *app) cmdEdit(args []string) error {
 		defer clear(origPT)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	} else {
+		origCT = nil
 	}
+	// Release decrypted private identities before launching the editor.
+	ids = nil
 
 	sigCh := make(chan os.Signal, 8)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
@@ -352,7 +355,7 @@ func (a *app) cmdEdit(args []string) error {
 	termSig, editErr := ed.run(a, tmp.path, sigCh)
 	if editErr != nil && termSig == nil {
 		if crashSig := exitSignal(editErr); crashSig != nil {
-			edited, readErr := readFileLimited(tmp.path, maxSecretSize)
+			edited, readErr := readRegularNoFollow(tmp.path, maxSecretSize, false)
 			unchanged := readErr == nil && ((origCT == nil && len(edited) == 0) || (origCT != nil && bytes.Equal(edited, origPT)))
 			clear(edited)
 			if unchanged {
@@ -365,7 +368,7 @@ func (a *app) cmdEdit(args []string) error {
 		return fmt.Errorf("editor exited with error (%v); edits discarded", editErr)
 	}
 
-	edited, err := readFileLimited(tmp.path, maxSecretSize)
+	edited, err := readRegularNoFollow(tmp.path, maxSecretSize, false)
 	if err != nil {
 		return preserveErr("failed to read edited temporary file", err)
 	}
@@ -387,15 +390,19 @@ func (a *app) cmdEdit(args []string) error {
 	if err := checkNoSubdirRecipients(root, name); err != nil {
 		return preserveErr("subdirectory recipients appeared during edit", err)
 	}
+	curRecData, err := readRegularNoFollow(recPath, maxCiphertextSize, false)
+	if err != nil || !bytes.Equal(curRecData, recData) {
+		return preserveErr("concurrent modification detected", errors.New(".age-recipients changed on disk while editing"))
+	}
+	if op := gitInProgressOp(root); op != "" {
+		return preserveErr("git state changed during edit", fmt.Errorf("git %s in progress in store", op))
+	}
 	if origCT == nil {
 		if _, err := os.Lstat(absPath); !errors.Is(err, os.ErrNotExist) {
 			return preserveErr("concurrent modification detected", errors.New("secret was created while editing"))
 		}
 	} else {
-		if _, err := checkNoSymlinkFile(absPath); err != nil {
-			return preserveErr("concurrent modification detected", err)
-		}
-		curCT, err := readFileLimited(absPath, maxCiphertextSize)
+		curCT, err := readRegularNoFollow(absPath, maxCiphertextSize, false)
 		if err != nil || !bytes.Equal(curCT, origCT) {
 			return preserveErr("concurrent modification detected", errors.New("secret changed on disk while editing"))
 		}

@@ -11,6 +11,12 @@ import (
 
 const linuxShmDir = "/dev/shm"
 
+func hardenProcess() {
+	var rl unix.Rlimit
+	_ = unix.Setrlimit(unix.RLIMIT_CORE, &rl)
+	_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+}
+
 func isTmpfs(path string) bool {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {

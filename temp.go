@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -88,14 +89,16 @@ func (t *secretTemp) remove() error {
 	if t == nil || t.dir == "" {
 		return nil
 	}
-	if entries, err := os.ReadDir(t.dir); err == nil {
-		for _, e := range entries {
-			p := filepath.Join(t.dir, e.Name())
-			if !t.ramBacked && e.Type().IsRegular() {
+	if !t.ramBacked {
+		_ = filepath.WalkDir(t.dir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if d.Type().IsRegular() {
 				zeroFile(p)
 			}
-			_ = os.Remove(p)
-		}
+			return nil
+		})
 	}
 	err := os.RemoveAll(t.dir)
 	if err == nil {
@@ -110,6 +113,11 @@ func zeroFile(path string) {
 		return
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY, 0o600)
+	if err != nil && errors.Is(err, os.ErrPermission) {
+		if os.Chmod(path, 0o600) == nil {
+			f, err = os.OpenFile(path, os.O_WRONLY, 0o600)
+		}
+	}
 	if err != nil {
 		return
 	}
@@ -170,7 +178,7 @@ func scanLeftoverTempDirs(getenv func(string) string, stderr io.Writer) {
 		if !ok || st.Uid != myUID {
 			continue
 		}
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
 			_, _ = fmt.Fprintf(stderr, "bpass: WARNING: leftover temporary directory from exited process (pid %d): %s\n", pid, fullPath)
 			_, _ = fmt.Fprintln(stderr, "bpass: WARNING: inspect for unrecovered edits and remove it manually when done.")
 		}

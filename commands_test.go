@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"filippo.io/age"
@@ -788,6 +789,22 @@ func TestCaseMismatchOnCaseInsensitiveFS(t *testing.T) {
 	if got, _ := te.mustRun("show", "email"); got != "updated-via-upper-store\n" {
 		t.Fatalf("show via case-mismatched store dir = %q", got)
 	}
+
+	// Unicode NFC vs NFD aliasing (macOS APFS matches NFD against NFC via Lstat).
+	te.env["BPASS_STORE_DIR"] = te.storeDir
+	nfc := "caf\u00e9"
+	nfd := "cafe\u0301"
+	if err := os.WriteFile(filepath.Join(probeDir, nfc), []byte("x"), 0o600); err == nil {
+		if _, err := os.Lstat(filepath.Join(probeDir, nfd)); err == nil {
+			te.setEditorScript(`printf 'nfc-secret\n' > "$1"`)
+			te.mustRun("edit", nfc)
+			for _, cmd := range [][]string{{"show", nfd}, {"edit", nfd}, {"rm", nfd}, {"mv", nfd, "moved"}} {
+				if code, _, stderr := te.run(cmd...); code == 0 || !strings.Contains(stderr, "aliases existing") {
+					t.Fatalf("%v should fail on NFC/NFD normalization mismatch: code=%d stderr=%q", cmd, code, stderr)
+				}
+			}
+		}
+	}
 }
 
 func TestStoreMustBeGitRoot(t *testing.T) {
@@ -903,6 +920,24 @@ func TestGitInProgressOpsBlockMutations(t *testing.T) {
 		}
 		_ = os.RemoveAll(p)
 	}
+
+	// Unmerged index conflict without MERGE_HEAD (e.g., git stash pop conflict).
+	blobOut, _, err := gitRun(te.storeDir, "rev-parse", "HEAD:s1.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := strings.TrimSpace(blobOut)
+	idxCmd := exec.Command("git", "-C", te.storeDir, "update-index", "--index-info")
+	idxCmd.Env = gitEnv()
+	idxCmd.Stdin = strings.NewReader(fmt.Sprintf("100644 %s 1\ts1.age\n100644 %s 2\ts1.age\n100644 %s 3\ts1.age\n", blob, blob, blob))
+	if out, err := idxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("update-index failed: %v\n%s", err, string(out))
+	}
+	for _, args := range [][]string{{"edit", "s1"}, {"rm", "s1"}, {"mv", "s1", "s2"}} {
+		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "unmerged conflict") {
+			t.Fatalf("%v during unmerged index: expected unmerged conflict refusal, got code=%d stderr=%q", args, code, stderr)
+		}
+	}
 }
 
 func TestEditFailedTempCleanupWarns(t *testing.T) {
@@ -1008,5 +1043,114 @@ exit 1
 	}
 	if entries, _ := os.ReadDir(te.tmpDir); len(entries) != 0 {
 		t.Fatalf("temp dir leaked after unmodified SIGQUIT: %v", entries)
+	}
+}
+
+func TestGitPathspecEnvAndLocalizedGit(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	t.Setenv("GIT_ICASE_PATHSPECS", "1")
+	t.Setenv("GIT_GLOB_PATHSPECS", "1")
+	t.Setenv("GIT_NOGLOB_PATHSPECS", "1")
+	t.Setenv("GIT_LITERAL_PATHSPECS", "1")
+	t.Setenv("GIT_SUPER_PREFIX", "sub/")
+	t.Setenv("GIT_QUARANTINE_PATH", "/nonexistent-quarantine")
+	t.Setenv("LC_ALL", "fr_FR.UTF-8")
+	t.Setenv("LANGUAGE", "fr")
+
+	te.setEditorScript(`printf 'pathspec-ok\n' > "$1"`)
+	te.mustRun("edit", "ps/one")
+	te.mustRun("mv", "ps/one", "ps/two")
+	te.mustRun("rm", "ps/two")
+	te.mustRun("git", "status")
+
+	// Non-git store under French locale must still detect "not a git repository" and show hint.
+	plain := t.TempDir()
+	te.env["BPASS_STORE_DIR"] = plain
+	if code, _, stderr := te.run("git", "status"); code == 0 || !strings.Contains(stderr, "not a git repository") || !strings.Contains(stderr, "git -C ") {
+		t.Fatalf("localized non-git error = (code=%d, %q)", code, stderr)
+	}
+}
+
+func TestEditRechecksRecipientsAndGitOpAfterEditor(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'orig\n' > "$1"`)
+	te.mustRun("edit", "recheck/s1")
+
+	recPath := filepath.Join(te.storeDir, ".age-recipients")
+	origRec, _ := os.ReadFile(recPath)
+
+	// 1. .age-recipients changes while editor is open -> refuse and preserve temp file.
+	te.setEditorScript(fmt.Sprintf(`
+printf 'edited-before-rec-change\n' > "$1"
+printf '# changed during edit\n' >> %q
+`, recPath))
+	code, _, stderr := te.run("edit", "recheck/s1")
+	if code == 0 || !strings.Contains(stderr, ".age-recipients changed") {
+		t.Fatalf("expected post-edit .age-recipients refusal: code=%d stderr=%q", code, stderr)
+	}
+	var recoveryPath string
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if _, after, ok := strings.Cut(line, "preserved for recovery at: "); ok {
+			recoveryPath = strings.TrimSpace(after)
+		}
+	}
+	if b, err := os.ReadFile(recoveryPath); err != nil || string(b) != "edited-before-rec-change\n" {
+		t.Fatalf("recovery file = (%q, %v)", string(b), err)
+	}
+	_ = os.RemoveAll(filepath.Dir(recoveryPath))
+	_ = os.WriteFile(recPath, origRec, 0o600)
+
+	// 2. Git rebase starts while editor is open -> refuse and preserve temp file.
+	rebaseDir := filepath.Join(te.storeDir, ".git", "rebase-merge")
+	te.setEditorScript(fmt.Sprintf(`
+printf 'edited-before-rebase\n' > "$1"
+mkdir -p %q
+`, rebaseDir))
+	code, _, stderr = te.run("edit", "recheck/s1")
+	if code == 0 || !strings.Contains(stderr, "git rebase in progress") {
+		t.Fatalf("expected post-edit rebase refusal: code=%d stderr=%q", code, stderr)
+	}
+	recoveryPath = ""
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if _, after, ok := strings.Cut(line, "preserved for recovery at: "); ok {
+			recoveryPath = strings.TrimSpace(after)
+		}
+	}
+	if b, err := os.ReadFile(recoveryPath); err != nil || string(b) != "edited-before-rebase\n" {
+		t.Fatalf("recovery file = (%q, %v)", string(b), err)
+	}
+	_ = os.RemoveAll(filepath.Dir(recoveryPath))
+	_ = os.RemoveAll(rebaseDir)
+}
+
+func TestInitTightensExistingStoreDirAndLsSkipsFIFO(t *testing.T) {
+	te := newTestEnv(t)
+	if err := os.MkdirAll(te.storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(te.storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	te.mustRun("init")
+
+	fi, err := os.Lstat(te.storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("existing store dir perm = %04o, want 0700", fi.Mode().Perm())
+	}
+
+	// FIFO with .age suffix must not appear in bpass ls.
+	fifo := filepath.Join(te.storeDir, "pipe.age")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := te.mustRun("ls")
+	if strings.Contains(out, "pipe") {
+		t.Fatalf("ls should skip FIFO .age entry, got %q", out)
 	}
 }

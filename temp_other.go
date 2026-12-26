@@ -2,7 +2,16 @@
 
 package main
 
-import "errors"
+import (
+	"errors"
+
+	"golang.org/x/sys/unix"
+)
+
+func hardenProcess() {
+	var rl unix.Rlimit
+	_ = unix.Setrlimit(unix.RLIMIT_CORE, &rl)
+}
 
 func isTmpfs(string) bool {
 	return false

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -16,6 +18,11 @@ func TestResolveTempBase(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		if _, _, err := resolveTempBase(mapGetenv(nil)); err == nil || !strings.Contains(err.Error(), "BPASS_TMPDIR") {
 			t.Fatalf("expected fail-closed error mentioning BPASS_TMPDIR on %s, got: %v", runtime.GOOS, err)
+		}
+	} else if isTmpfs("/dev/shm") {
+		base, ramBacked, err := resolveTempBase(mapGetenv(nil))
+		if err != nil || base != "/dev/shm" || !ramBacked {
+			t.Fatalf("linux defaultTempBase = (%q, %v, %v), want (/dev/shm, true, nil)", base, ramBacked, err)
 		}
 	}
 
@@ -63,14 +70,24 @@ func TestSecretTempPermissionsAndZeroFill(t *testing.T) {
 		t.Fatalf("temp file mode = %04o, want 0600", fileInfo.Mode().Perm())
 	}
 
-	// Directly verify zeroFile overwrites bytes with zeroes.
-	zeroFile(tmp.path)
-	data, err := os.ReadFile(tmp.path)
-	if err != nil {
+	// Verify secretTemp.remove() recursively walks subdirectories, handles 0400 files,
+	// and zero-fills inodes before unlinking (observed via hardlinks outside tmp.dir).
+	nestedDir := filepath.Join(tmp.dir, "sub")
+	if err := os.Mkdir(nestedDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(data, make([]byte, len("sensitive plaintext"))) {
-		t.Fatalf("zeroFile did not overwrite content with zeros: %x", data)
+	roFile := filepath.Join(nestedDir, "readonly.bak")
+	if err := os.WriteFile(roFile, []byte("nested-ro-secret"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	probeBase := t.TempDir()
+	secretLink := filepath.Join(probeBase, "secret.link")
+	roLink := filepath.Join(probeBase, "ro.link")
+	if err := os.Link(tmp.path, secretLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(roFile, roLink); err != nil {
+		t.Fatal(err)
 	}
 
 	dirPath := tmp.dir
@@ -79,6 +96,12 @@ func TestSecretTempPermissionsAndZeroFill(t *testing.T) {
 	}
 	if _, err := os.Stat(dirPath); !os.IsNotExist(err) {
 		t.Fatalf("temp dir should be deleted, stat err=%v", err)
+	}
+	if data, err := os.ReadFile(secretLink); err != nil || !bytes.Equal(data, make([]byte, len("sensitive plaintext"))) {
+		t.Fatalf("remove() did not zero-fill secret file: data=%x err=%v", data, err)
+	}
+	if roData, err := os.ReadFile(roLink); err != nil || !bytes.Equal(roData, make([]byte, len("nested-ro-secret"))) {
+		t.Fatalf("remove() did not recursively zero-fill 0400 nested file: data=%x err=%v", roData, err)
 	}
 }
 
@@ -96,7 +119,15 @@ func TestScanLeftoverTempDirs(t *testing.T) {
 	deadDir := filepath.Join(base, fmt.Sprintf("bpass-%d-deadbeef", deadPID))
 	liveDir := filepath.Join(base, fmt.Sprintf("bpass-%d-liveproc", os.Getpid()))
 	otherDir := filepath.Join(base, "unrelated-dir")
-	for _, d := range []string{deadDir, liveDir, otherDir} {
+	dirs := []string{deadDir, liveDir, otherDir}
+	var epermDir string
+	if errors.Is(syscall.Kill(1, 0), syscall.EPERM) {
+		// PID 1 is owned by another user (typically root), so kill(1, 0) returns EPERM,
+		// proving our leftover directory's old PID was recycled by another user.
+		epermDir = filepath.Join(base, "bpass-1-reusedpid")
+		dirs = append(dirs, epermDir)
+	}
+	for _, d := range dirs {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -107,6 +138,9 @@ func TestScanLeftoverTempDirs(t *testing.T) {
 	out := stderr.String()
 	if !strings.Contains(out, deadDir) {
 		t.Fatalf("expected warning for dead PID dir %q, got %q", deadDir, out)
+	}
+	if epermDir != "" && !strings.Contains(out, epermDir) {
+		t.Fatalf("expected warning for EPERM recycled-PID dir %q, got %q", epermDir, out)
 	}
 	if strings.Contains(out, liveDir) {
 		t.Fatalf("must not warn for live PID dir %q, got %q", liveDir, out)

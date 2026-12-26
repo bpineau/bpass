@@ -22,6 +22,12 @@ var strippedGitEnvVars = []string{
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
 	"GIT_NAMESPACE",
 	"GIT_PREFIX",
+	"GIT_SUPER_PREFIX",
+	"GIT_QUARANTINE_PATH",
+	"GIT_ICASE_PATHSPECS",
+	"GIT_GLOB_PATHSPECS",
+	"GIT_NOGLOB_PATHSPECS",
+	"GIT_LITERAL_PATHSPECS",
 }
 
 func stripEnv(env []string, names ...string) []string {
@@ -49,7 +55,7 @@ func gitEnv() []string {
 func gitRun(storeDir string, args ...string) (string, string, error) {
 	fullArgs := append([]string{"-C", storeDir}, args...)
 	cmd := exec.Command("git", fullArgs...)
-	cmd.Env = gitEnv()
+	cmd.Env = append(stripEnv(gitEnv(), "LC_ALL", "LANG", "LANGUAGE"), "LC_ALL=C", "LANGUAGE=C")
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -70,20 +76,20 @@ func checkStoreGitRoot(root string) error {
 	if err != nil {
 		detail := firstNonEmpty(strings.TrimSpace(stderr), err.Error())
 		if strings.Contains(strings.ToLower(detail), "not a git repository") {
-			return fmt.Errorf("store at %s is not a git repository (%s); initialize git with 'git -C %s init'", root, detail, root)
+			return fmt.Errorf("store at %s is not a git repository (%s); initialize git with 'git -C %q init'", root, detail, root)
 		}
 		return fmt.Errorf("failed to inspect git repository at %s: %s", root, detail)
 	}
 	inWorkTree, prefix, _ := strings.Cut(strings.TrimRight(out, "\r\n"), "\n")
 	if inWorkTree != "true" {
-		return fmt.Errorf("store at %s is not a git work tree; initialize git with 'git -C %s init'", root, root)
+		return fmt.Errorf("store at %s is not a git work tree; initialize git with 'git -C %q init'", root, root)
 	}
 	if strings.TrimSpace(prefix) != "" {
 		top, _, _ := gitRun(root, "rev-parse", "--show-toplevel")
 		if top = strings.TrimSpace(top); top != "" {
-			return fmt.Errorf("store at %s is not a git repository root (found parent repo at %s); initialize git with 'git -C %s init'", root, top, root)
+			return fmt.Errorf("store at %s is not a git repository root (found parent repo at %s); initialize git with 'git -C %q init'", root, top, root)
 		}
-		return fmt.Errorf("store at %s is not a git repository root; initialize git with 'git -C %s init'", root, root)
+		return fmt.Errorf("store at %s is not a git repository root; initialize git with 'git -C %q init'", root, root)
 	}
 	return nil
 }
@@ -109,6 +115,9 @@ func gitInProgressOp(storeDir string) string {
 				return "rebase"
 			}
 		}
+	}
+	if out, _, err := gitRun(storeDir, "ls-files", "--unmerged"); err == nil && strings.TrimSpace(out) != "" {
+		return "unmerged conflict"
 	}
 	return ""
 }

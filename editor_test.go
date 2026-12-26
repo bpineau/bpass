@@ -90,6 +90,7 @@ func TestDetectEditorKindAndHardeningFlags(t *testing.T) {
 	binDir := t.TempDir()
 
 	nvimBin := writeFakeBin(t, binDir, "nvim", `echo "NVIM v0.13.0"`)
+	nvimAppImg := writeFakeBin(t, binDir, "nvim.appimage", `echo "NVIM v0.13.0"`)
 	vimBasic := writeFakeBin(t, binDir, "vim.basic", `echo "VIM - Vi IMproved 9.2"`)
 	viLink := filepath.Join(binDir, "vi")
 	if err := os.Symlink(vimBasic, viLink); err != nil {
@@ -100,6 +101,11 @@ func TestDetectEditorKindAndHardeningFlags(t *testing.T) {
 	if err := os.Symlink(vimGtk3, gvimLink); err != nil {
 		t.Fatal(err)
 	}
+	vimxBin := writeFakeBin(t, binDir, "vimx", `echo "VIM - Vi IMproved 9.2"`)
+	gvimXLink := filepath.Join(t.TempDir(), "gvim")
+	if err := os.Symlink(vimxBin, gvimXLink); err != nil {
+		t.Fatal(err)
+	}
 	mvimBin := writeFakeBin(t, binDir, "mvim", `echo "VIM - Vi IMproved 9.2"`)
 	nviBin := writeFakeBin(t, binDir, "vi-nvi", `echo "Version 1.81"`)
 	nviLink := filepath.Join(t.TempDir(), "vi")
@@ -108,23 +114,25 @@ func TestDetectEditorKindAndHardeningFlags(t *testing.T) {
 	}
 	nanoBin := writeFakeBin(t, binDir, "nano", `echo "GNU nano"`)
 
-	kind := detectEditorKind(nvimBin)
-	if kind != editorNeovim {
-		t.Fatalf("nvim: got %v, want editorNeovim", kind)
-	}
-	flags := vimHardeningArgs(kind)
-	if slices.Contains(flags, "-f") || !strings.Contains(strings.Join(flags, " "), "shada=") {
-		t.Fatalf("unexpected nvim flags: %#v", flags)
+	for _, nv := range []string{nvimBin, nvimAppImg} {
+		kind := detectEditorKind(nv)
+		if kind != editorNeovim {
+			t.Fatalf("%s: got %v, want editorNeovim", nv, kind)
+		}
+		flags := vimHardeningArgs(kind)
+		if slices.Contains(flags, "-f") || !strings.Contains(strings.Join(flags, " "), "shada=") {
+			t.Fatalf("unexpected nvim flags for %s: %#v", nv, flags)
+		}
 	}
 
-	// All Vim variants (including symlinks like vi -> vim.basic and gvim -> vim.gtk3)
+	// All Vim variants (including symlinks like vi -> vim.basic, gvim -> vim.gtk3, gvim -> vimx)
 	// receive -f and viminfo=.
-	for _, vimEd := range []string{viLink, gvimLink, mvimBin} {
-		kind = detectEditorKind(vimEd)
+	for _, vimEd := range []string{viLink, gvimLink, gvimXLink, mvimBin} {
+		kind := detectEditorKind(vimEd)
 		if kind != editorVim {
 			t.Fatalf("%s: got %v, want editorVim", vimEd, kind)
 		}
-		flags = vimHardeningArgs(kind)
+		flags := vimHardeningArgs(kind)
 		if len(flags) == 0 || flags[0] != "-f" || !strings.Contains(strings.Join(flags, " "), "viminfo=") {
 			t.Fatalf("unexpected vim flags for %s: %#v", vimEd, flags)
 		}

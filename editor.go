@@ -136,10 +136,10 @@ func resolveEditorPath(bin string) string {
 
 func isVimLikeName(base string) bool {
 	switch base {
-	case "nvim", "neovim", "vi", "vim", "gvim", "mvim":
+	case "nvim", "neovim", "vi", "vim", "vimx", "gvim", "mvim":
 		return true
 	default:
-		return strings.HasPrefix(base, "vim.")
+		return strings.HasPrefix(base, "vim.") || strings.HasPrefix(base, "nvim.")
 	}
 }
 

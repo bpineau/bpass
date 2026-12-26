@@ -155,6 +155,7 @@ func TestValidateSecretName(t *testing.T) {
 		"foo\x00bar",
 		"foo\nbar",
 		"foo\tbar",
+		"foo\u202ebar",
 		"C:foo",
 		"c:dir/foo",
 		".",
