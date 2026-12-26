@@ -1,0 +1,104 @@
+# bpass
+
+`bpass` is a minimal, single-user, standalone Go CLI secret manager built directly on `filippo.io/age` v1.4.0 using hybrid post-quantum encryption (`mlkem768x25519`).
+
+It stores one binary `.age` file per secret (raw UTF-8 bytes) in a standard Git repository, keeping the on-disk format and identity file interoperable side-by-side with `gopass`, `passage`, and raw `age` v1.4.0.
+
+## Install
+
+Requires Go 1.26 or newer and `git`:
+
+```sh
+go install github.com/bpineau/bpass@latest
+```
+
+## Commands
+
+- `bpass init` - Initialize a new store (refuses if `.age-recipients` or `.git` already exists). Creates a new passphrase-encrypted post-quantum identity file (scrypt work factor 19) if missing, or reuses an existing one without overwriting it.
+- `bpass ls [prefix]` - List secrets sorted lexicographically (`.`-prefixed files/directories and symlinks are skipped).
+- `bpass show <name>` - Decrypt `<name>.age` and write its exact bytes verbatim to `stdout`.
+- `bpass edit <name>` - Edit or create `<name>.age` in a RAM-backed temporary file (`$BPASS_EDITOR`, `$VISUAL`, `$EDITOR`, or `vi`), verify recipients and optimistic concurrency, write atomically (`0600`), and commit strictly that path in Git.
+- `bpass rm <name>` - Remove a committed secret (refuses if untracked or modified in Git), prune empty parent directories, and commit the removal.
+- `bpass mv <old> <new>` - Move/rename a secret, prune empty parent directories, and commit the change.
+- `bpass git <args...>` - Run `git` inside the store directory with inherited `GIT_*` and `AGEDEBUG` variables stripped.
+
+## Environment Variables
+
+- **Store directory** (checked in order; `~/.password-store` is never probed):
+  1. `BPASS_STORE_DIR`
+  2. `PASSWORD_STORE_DIR`
+  3. `$XDG_DATA_HOME/gopass/stores/root` (default `~/.local/share/gopass/stores/root`)
+- **Identity file** (binary `age` scrypt-encrypted file, mode `0600`):
+  1. `BPASS_IDENTITY_FILE`
+  2. `$XDG_CONFIG_HOME/gopass/age/identities` (default `~/.config/gopass/age/identities`)
+- **Editor**: `BPASS_EDITOR` -> `VISUAL` -> `EDITOR` -> `vi` (parsed with POSIX shell-word quoting, without invoking `/bin/sh -c`).
+- **Temporary directory**: Linux requires `/dev/shm` to be a writable `tmpfs` (fail closed otherwise). Non-Linux platforms fail closed unless `BPASS_TMPDIR` is explicitly set. When `BPASS_TMPDIR` is not `tmpfs`, `bpass` warns on `stderr` and best-effort zero-fills temporary files before unlinking.
+
+## Editor Hardening and Signals
+
+When the editor binary resolves (via `LookPath` + `EvalSymlinks` and a `--version` check) to Vim or Neovim (`nvim`, `neovim`, `vi`, `vim`, `gvim`, `mvim`, `vim.*`), `bpass` prepends:
+
+```text
+-n -i NONE --cmd "<disable swap/backup/modeline/undo/shada-or-viminfo>" -c "<same>"
+```
+
+(`vim` variants also receive `-f` so GUI builds such as `gvim`, `mvim`, or `vim -g` stay in the foreground instead of forking.)
+
+Important notes:
+- These flags do **not** prevent Neovim/Vim plugins (LSPs, AI assistants, fuzzy pickers) from reading open buffers. Prefer `BPASS_EDITOR="nvim --clean"` or `BPASS_EDITOR="nvim -u $HOME/.config/nvim/secrets.lua"`.
+- In quoted strings, expand `$HOME` in your shell rather than embedding a literal `~`.
+- If the first word of your editor command is not recognized as Vim/Neovim (for example `env ... nvim`, `nano`, or a wrapper script), `bpass` prints a notice on `stderr` and adds no hardening flags. Any custom editor or wrapper script must block in the foreground until closed (for example `code --wait`).
+- On `SIGHUP` or `SIGTERM` during `edit` (such as an SSH disconnect), `bpass` waits for the editor to exit and saves/commits changes only if they were already written to the temporary file (for example via `:w`). If a crash or `SIGKILL` leaves a `bpass-<pid>-*` directory behind, subsequent `bpass` commands warn on `stderr` with the exact recovery path.
+
+## Interoperability (`gopass`, `passage`, `age` v1.4.0)
+
+`bpass` uses the exact same default store directory and encrypted identity file path as `gopass`, binary `.age` files with raw UTF-8 plaintext, and bare `age1pq1...` lines in root `.age-recipients` (never inline `#` comments).
+
+- **`passage`**: works on the same store and identity file by setting:
+  ```sh
+  export PASSAGE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gopass/stores/root"
+  export PASSAGE_IDENTITIES_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/gopass/age/identities"
+  # If your distribution's age is older than v1.3/v1.4, point to age v1.4.0:
+  export PASSAGE_AGE=/usr/local/bin/age
+  ```
+- **Do NOT run `passage git init`** on a shared store: it writes `*.age diff=age` into `.gitattributes` and configures a decrypting `diff.age.textconv` filter in `.git/config`.
+- **Prefer `bpass` or `gopass` for edits over `passage`**: `passage` writes ciphertext in place (`age -o`), whereas `bpass` and `gopass` write atomically via temp file + rename.
+- **`gopass` notes**:
+  - `gopass edit` normalizes CRLF/CR to LF and ensures a trailing newline; `bpass` preserves bytes verbatim.
+  - `gopass` runs an unscoped `git commit` (sweeping other staged files); `bpass` always commits strictly with `git commit --only -- <paths>`.
+  - `gopass` pins a TOFU hash of `.age-recipients`: if `.age-recipients` changes outside `gopass`, `gopass` prompts once for `gopass recipients ack`.
+  - If `gopass` rewrites `~/.config/gopass/age/identities`, it uses scrypt work factor 18, which `bpass` reads cleanly (`scryptMaxWorkFactor = 20`).
+
+## Security Model and Trade-Offs
+
+- **Post-quantum hybrid only**: `bpass` only generates, parses, and encrypts to `mlkem768x25519` (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`) keys. Classic X25519, SSH, and `age` plugins are never used.
+- **Exact `.age-recipients` match**: before saving on `edit`, `bpass` requires root `.age-recipients` to match the exact set of post-quantum public keys in the local identity file (single-user store; blocks silent third-party recipient injection). Subdirectory `.age-recipients` files are not supported and are refused on `edit` and `mv`.
+- **No custom inner envelope**: to stay compatible with `gopass`, `passage`, and raw `age -d`, `bpass` stores raw UTF-8 plaintext inside standard `age` v1 files. As a consequence, plaintext byte length is visible (`age-inspect`), the symmetric `fileKey` is 128-bit (`age` v1 format), and protection against file-swapping, forgery, or Git rollback relies on single-user store integrity (no commit-signature or rollback-pin verification in v1).
+- **Deletion**: `bpass rm` commits a file removal; it does **not** scrub Git history or backups.
+- **Temporary files**: Linux uses `/dev/shm` (`tmpfs`), which avoids normal disk writes, but `tmpfs` pages can still be swapped out if the host has unencrypted swap enabled.
+- **Core dumps**: `bpass` sets `RLIMIT_CORE = 0` at startup on Unix, which disables traditional core dumps but does not by itself guarantee immunity against system crash reporters (such as `apport`).
+
+## Operational Recipes
+
+### Change identity passphrase without writing the private key in clear to disk
+
+Verify `age` is v1.4.0 first (`age --version`):
+
+```sh
+(umask 077
+ key=$(age -d ~/.config/gopass/age/identities) &&
+ printf '%s\n' "$key" | age -p -o ~/.config/gopass/age/identities.new)
+# Verify decryption of an existing secret before replacing:
+BPASS_IDENTITY_FILE=~/.config/gopass/age/identities.new bpass show <name> > /dev/null
+mv ~/.config/gopass/age/identities.new ~/.config/gopass/age/identities
+```
+
+The decrypted key stays in shell memory (`printf` is a shell builtin in POSIX shells) and is never written in clear to disk. Note: `age -p` encrypts with scrypt work factor 18, which `bpass` reads cleanly.
+
+### Offline backup
+
+Back up either:
+- the 77-character `AGE-SECRET-KEY-PQ-1...` line printed via `age -d ~/.config/gopass/age/identities` on paper/metal offline, or
+- the encrypted `~/.config/gopass/age/identities` file together with its passphrase stored securely offline.
+
+Losing the identity key or passphrase permanently loses access to all encrypted secrets.

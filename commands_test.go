@@ -1,0 +1,616 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"filippo.io/age"
+)
+
+type testEnv struct {
+	t        *testing.T
+	storeDir string
+	idFile   string
+	tmpDir   string
+	env      map[string]string
+	pass     string
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	t.Setenv("GIT_AUTHOR_NAME", "Test User")
+	t.Setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Test User")
+	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+
+	root := t.TempDir()
+	te := &testEnv{
+		t:        t,
+		storeDir: filepath.Join(root, "store"),
+		idFile:   filepath.Join(root, "config", "identities"),
+		tmpDir:   filepath.Join(root, "tmp"),
+		pass:     "correct-horse-battery-staple",
+	}
+	if err := os.MkdirAll(te.tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	te.env = map[string]string{
+		"HOME":                root,
+		"BPASS_STORE_DIR":     te.storeDir,
+		"BPASS_IDENTITY_FILE": te.idFile,
+		"BPASS_TMPDIR":        te.tmpDir,
+	}
+	return te
+}
+
+func (te *testEnv) run(args ...string) (code int, stdout, stderr string) {
+	te.t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	a := &app{
+		stdin:      strings.NewReader(""),
+		stdout:     &outBuf,
+		stderr:     &errBuf,
+		getenv:     mapGetenv(te.env),
+		isTerminal: func() bool { return true },
+		prompter:   func(string) ([]byte, error) { return []byte(te.pass), nil },
+		scryptWork: 10, // fast for unit tests; real 19/20 tested in crypto_test.go
+	}
+	code = a.run(args)
+	return code, outBuf.String(), errBuf.String()
+}
+
+func (te *testEnv) mustRun(args ...string) (stdout, stderr string) {
+	te.t.Helper()
+	code, out, errOut := te.run(args...)
+	if code != 0 {
+		te.t.Fatalf("bpass %v failed (code=%d)\nstdout: %s\nstderr: %s", args, code, out, errOut)
+	}
+	return out, errOut
+}
+
+func (te *testEnv) setEditorScript(body string) {
+	te.t.Helper()
+	p := writeFakeBin(te.t, te.t.TempDir(), "test-editor", body)
+	te.env["BPASS_EDITOR"] = p
+}
+
+func TestInitReuseAndRefuse(t *testing.T) {
+	te := newTestEnv(t)
+	_, stderr := te.mustRun("init")
+	if !strings.Contains(stderr, "AGE-SECRET-KEY-PQ-1") {
+		t.Fatalf("expected backup reminder on stderr, got: %q", stderr)
+	}
+
+	// Verify permissions on identity file (0600) and .age-recipients (0600).
+	for _, p := range []string{te.idFile, filepath.Join(te.storeDir, ".age-recipients")} {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("%s perm = %04o, want 0600", p, fi.Mode().Perm())
+		}
+	}
+
+	// Second init in same store must refuse and change nothing.
+	recBefore, _ := os.ReadFile(filepath.Join(te.storeDir, ".age-recipients"))
+	code, _, stderr := te.run("init")
+	if code == 0 || !strings.Contains(stderr, "already initialized") {
+		t.Fatalf("second init should fail: code=%d stderr=%q", code, stderr)
+	}
+	recAfter, _ := os.ReadFile(filepath.Join(te.storeDir, ".age-recipients"))
+	if !bytes.Equal(recBefore, recAfter) {
+		t.Fatal("second init modified .age-recipients")
+	}
+
+	// Init a brand new store reusing the existing identity file must NOT overwrite it.
+	idBefore, err := os.ReadFile(te.idFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	te.storeDir = filepath.Join(t.TempDir(), "store2")
+	te.env["BPASS_STORE_DIR"] = te.storeDir
+	te.mustRun("init")
+
+	idAfter, err := os.ReadFile(te.idFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(idBefore, idAfter) {
+		t.Fatal("init overwrote existing identity file")
+	}
+	rec2, _ := os.ReadFile(filepath.Join(te.storeDir, ".age-recipients"))
+	if !bytes.Equal(recBefore, rec2) {
+		t.Fatal("reused identity produced different .age-recipients")
+	}
+}
+
+func TestInitMissingGitIdentityGuidance(t *testing.T) {
+	te := newTestEnv(t)
+	// Force git commit to reject missing user.name/user.email regardless of host gitconfig.
+	cfgPath := filepath.Join(t.TempDir(), "empty.gitconfig")
+	if err := os.WriteFile(cfgPath, []byte("[user]\n\tuseConfigOnly = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", cfgPath)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	code, _, stderr := te.run("init")
+	if code == 0 {
+		t.Fatalf("expected init commit failure without git identity, got code=0 stderr=%q", stderr)
+	}
+	for _, want := range []string{
+		"WERE created",
+		"AGE-SECRET-KEY-PQ-1",
+		"bpass git commit -m \"Initialize bpass store\"",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("init failure stderr missing %q:\n%s", want, stderr)
+		}
+	}
+
+	// Verify following the printed remedy succeeds because .age-recipients is already staged.
+	_, _, err := gitRun(te.storeDir, "config", "user.name", "Recovered User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = gitRun(te.storeDir, "config", "user.email", "recovered@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	te.mustRun("git", "commit", "-m", "Initialize bpass store")
+}
+
+func TestUnlockPassphraseRetriesAndNonScrypt(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// Wrong twice, right on 3rd attempt.
+	attempts := 0
+	var errBuf bytes.Buffer
+	a := &app{
+		stderr: &errBuf,
+		prompter: func(string) ([]byte, error) {
+			attempts++
+			if attempts < 3 {
+				return []byte("wrong-pass"), nil
+			}
+			return []byte(te.pass), nil
+		},
+	}
+	if ids, err := a.unlockIdentities(te.idFile); err != nil || len(ids) != 1 {
+		t.Fatalf("expected unlock on 3rd attempt, got ids=%d err=%v", len(ids), err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	// Non-scrypt identity file must fail BEFORE prompting even once.
+	pqID, _ := age.GenerateHybridIdentity()
+	nonScrypt, _ := encryptSecret([]byte(pqID.String()+"\n"), []*age.HybridRecipient{pqID.Recipient()})
+	badIDFile := filepath.Join(t.TempDir(), "non-scrypt-id")
+	if err := os.WriteFile(badIDFile, nonScrypt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prompts := 0
+	a.prompter = func(string) ([]byte, error) {
+		prompts++
+		return []byte("pw"), nil
+	}
+	if _, err := a.unlockIdentities(badIDFile); err == nil || !strings.Contains(err.Error(), "not passphrase-encrypted") {
+		t.Fatalf("expected non-scrypt error, got %v", err)
+	}
+	if prompts != 0 {
+		t.Fatalf("prompted %d times on non-scrypt identity file, want 0", prompts)
+	}
+}
+
+func TestEditShowLsScopedCommitAndLeftoverWarning(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// Stage an unrelated file in git to prove bpass edit commits ONLY its own path.
+	unrelated := filepath.Join(te.storeDir, "unrelated.txt")
+	if err := os.WriteFile(unrelated, []byte("keep-staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRun(te.storeDir, "add", "--", "unrelated.txt"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create secret with no trailing newline + CRLF to prove show outputs verbatim bytes.
+	te.setEditorScript(`printf 'user: alice\r\npass: s3cr3t' > "$1"`)
+	_, stderr := te.mustRun("edit", "work/email")
+	if !strings.Contains(stderr, "pending git changes") {
+		t.Fatalf("expected pending git warning before edit, got %q", stderr)
+	}
+	if !strings.Contains(stderr, "bpass: saved work/email (") {
+		t.Fatalf("expected saved confirmation, got %q", stderr)
+	}
+
+	// Unrelated file must still be staged, not swept into commit.
+	st, err := gitStatusPorcelain(te.storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(st, "A  unrelated.txt") {
+		t.Fatalf("unrelated staged file was swept or lost; status=%q", st)
+	}
+
+	// Create a leftover dead-PID directory and verify show prints warning ONLY to stderr
+	// while stdout stays verbatim.
+	deadCmd := exec.Command("true")
+	if err := deadCmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	deadDir := filepath.Join(te.tmpDir, fmt.Sprintf("bpass-%d-dead1234", deadCmd.Process.Pid))
+	if err := os.Mkdir(deadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr := te.mustRun("show", "work/email")
+	if stdout != "user: alice\r\npass: s3cr3t" {
+		t.Fatalf("show stdout = %q, want verbatim bytes", stdout)
+	}
+	if !strings.Contains(stderr, deadDir) {
+		t.Fatalf("expected leftover warning on stderr, got %q", stderr)
+	}
+	_ = os.RemoveAll(deadDir)
+
+	// Unchanged edit leaves no new commit and prints unchanged.
+	te.setEditorScript(`true`)
+	_, stderr = te.mustRun("edit", "work/email")
+	if !strings.Contains(stderr, "work/email unchanged") {
+		t.Fatalf("expected unchanged message, got %q", stderr)
+	}
+
+	// Nonzero exit without signal (:cq) discards edits.
+	te.setEditorScript(`printf 'discard-me' > "$1"; exit 1`)
+	code, _, _ := te.run("edit", "work/email")
+	if code == 0 {
+		t.Fatal("expected nonzero exit when editor exits 1")
+	}
+	stdout, _ = te.mustRun("show", "work/email")
+	if stdout != "user: alice\r\npass: s3cr3t" {
+		t.Fatalf("discarded edit modified secret: %q", stdout)
+	}
+
+	// Empty new secret does not create file.
+	te.setEditorScript(`true`)
+	_, stderr = te.mustRun("edit", "empty/new")
+	if !strings.Contains(stderr, "empty/new unchanged") {
+		t.Fatalf("expected unchanged for empty new secret, got %q", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(te.storeDir, "empty", "new.age")); !os.IsNotExist(err) {
+		t.Fatal("empty new secret should not be written")
+	}
+
+	// Test ls and ls [prefix] including symlinked store root.
+	te.setEditorScript(`printf 'val2\n' > "$1"`)
+	te.mustRun("edit", "workshop/item")
+	te.mustRun("edit", "work")
+
+	stdout, _ = te.mustRun("ls")
+	if stdout != "work\nwork/email\nworkshop/item\n" {
+		t.Fatalf("ls stdout = %q", stdout)
+	}
+	stdout, _ = te.mustRun("ls", "work")
+	if stdout != "work\nwork/email\n" {
+		t.Fatalf("ls work stdout = %q, must not include workshop/item", stdout)
+	}
+	stdout, _ = te.mustRun("ls", "work/")
+	if stdout != "work\nwork/email\n" {
+		t.Fatalf("ls work/ stdout = %q", stdout)
+	}
+
+	// Symlinked store root must still list everything.
+	storeLink := filepath.Join(t.TempDir(), "linked-store")
+	if err := os.Symlink(te.storeDir, storeLink); err != nil {
+		t.Fatal(err)
+	}
+	te.env["BPASS_STORE_DIR"] = storeLink
+	stdout, _ = te.mustRun("ls")
+	if stdout != "work\nwork/email\nworkshop/item\n" {
+		t.Fatalf("ls via symlinked store root = %q", stdout)
+	}
+}
+
+func TestEditRecipientMismatchConcurrencyAndGitFailure(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// Create initial secret.
+	te.setEditorScript(`printf 'v1\n' > "$1"`)
+	te.mustRun("edit", "app/db")
+
+	// 1. Optimistic concurrency check: target changes on disk during edit -> KEEP temp file!
+	secretPath := filepath.Join(te.storeDir, "app", "db.age")
+	te.setEditorScript(fmt.Sprintf(`
+printf 'edited-by-user\n' > "$1"
+printf 'x' >> %q
+`, secretPath))
+	code, _, stderr := te.run("edit", "app/db")
+	if code == 0 || !strings.Contains(stderr, "concurrent modification") {
+		t.Fatalf("expected concurrent modification error: code=%d stderr=%q", code, stderr)
+	}
+	// Extract recovery path from stderr and verify plaintext is preserved intact.
+	var recoveryPath string
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if _, after, ok := strings.Cut(line, "preserved for recovery at: "); ok {
+			recoveryPath = strings.TrimSpace(after)
+		}
+	}
+	if recoveryPath == "" {
+		t.Fatalf("missing recovery path in stderr: %q", stderr)
+	}
+	recovered, err := os.ReadFile(recoveryPath)
+	if err != nil || string(recovered) != "edited-by-user\n" {
+		t.Fatalf("recovered plaintext = (%q, %v), want %q", string(recovered), err, "edited-by-user\n")
+	}
+	_ = os.RemoveAll(filepath.Dir(recoveryPath))
+	// Restore clean secret from git.
+	if _, _, err := gitRun(te.storeDir, "checkout", "--", "app/db.age"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Git commit failure after atomic rename: secret IS saved on disk, temp dir IS deleted.
+	hookDir := t.TempDir()
+	hookPath := filepath.Join(hookDir, "pre-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho hook-rejected >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRun(te.storeDir, "config", "core.hooksPath", hookDir); err != nil {
+		t.Fatal(err)
+	}
+	te.setEditorScript(`printf 'v2-saved-despite-git\n' > "$1"`)
+	code, _, stderr = te.run("edit", "app/db")
+	if code == 0 || !strings.Contains(stderr, "WAS saved on disk") || !strings.Contains(stderr, "bpass git status") {
+		t.Fatalf("expected loud post-save git failure error: code=%d stderr=%q", code, stderr)
+	}
+	// Verify secret WAS saved on disk and decrypts to v2.
+	stdout, _ := te.mustRun("show", "app/db")
+	if stdout != "v2-saved-despite-git\n" {
+		t.Fatalf("secret on disk = %q, want v2-saved-despite-git", stdout)
+	}
+	// Temp dir should have been removed because atomic rename succeeded.
+	entries, _ := os.ReadDir(te.tmpDir)
+	if len(entries) != 0 {
+		t.Fatalf("temp dir should be deleted after successful rename, found: %v", entries)
+	}
+	_, _, _ = gitRun(te.storeDir, "config", "--unset", "core.hooksPath")
+	_, _, _ = gitRun(te.storeDir, "commit", "-am", "commit v2")
+
+	// 3. Exact .age-recipients mismatch refuses edit.
+	otherID, _ := age.GenerateHybridIdentity()
+	recPath := filepath.Join(te.storeDir, ".age-recipients")
+	origRec, _ := os.ReadFile(recPath)
+	if err := os.WriteFile(recPath, append(origRec, []byte(otherID.Recipient().String()+"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	te.setEditorScript(`printf 'should-not-run\n' > "$1"`)
+	code, _, stderr = te.run("edit", "app/db")
+	if code == 0 || !strings.Contains(stderr, "does not match local identity") {
+		t.Fatalf("expected recipient mismatch error: code=%d stderr=%q", code, stderr)
+	}
+	_ = os.WriteFile(recPath, origRec, 0o600)
+
+	// 4. Subdirectory .age-recipients refuses edit.
+	subRec := filepath.Join(te.storeDir, "app", ".age-recipients")
+	if err := os.WriteFile(subRec, origRec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = te.run("edit", "app/db")
+	if code == 0 || !strings.Contains(stderr, "subdirectory recipients") {
+		t.Fatalf("expected subdir recipients refusal: code=%d stderr=%q", code, stderr)
+	}
+	_ = os.Remove(subRec)
+
+	// 5. Active git merge (MERGE_HEAD) or cherry-pick (CHERRY_PICK_HEAD) refuses edit.
+	headSHA, _, _ := gitRun(te.storeDir, "rev-parse", "HEAD")
+	for _, ref := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD"} {
+		refPath := filepath.Join(te.storeDir, ".git", ref)
+		if err := os.WriteFile(refPath, []byte(headSHA), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = te.run("edit", "app/db")
+		if code == 0 || !strings.Contains(stderr, "in progress") {
+			t.Fatalf("expected %s refusal: code=%d stderr=%q", ref, code, stderr)
+		}
+		_ = os.Remove(refPath)
+	}
+}
+
+func TestRmGuardsAndPrune(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	te.setEditorScript(`printf 'secret-a\n' > "$1"`)
+	te.mustRun("edit", "a/b/s1")
+	te.mustRun("edit", "other")
+
+	// 1. Untracked secret refused.
+	untracked := filepath.Join(te.storeDir, "untracked.age")
+	if err := os.WriteFile(untracked, []byte("age-encryption.org/v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := te.run("rm", "untracked"); code == 0 {
+		t.Fatal("rm must refuse untracked secret")
+	}
+	_ = os.Remove(untracked)
+
+	// 2. Ignored (*.age in .git/info/exclude) untracked secret refused (Amendment 1).
+	excludePath := filepath.Join(te.storeDir, ".git", "info", "exclude")
+	if err := os.WriteFile(excludePath, []byte("ignored.age\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ignoredFile := filepath.Join(te.storeDir, "ignored.age")
+	if err := os.WriteFile(ignoredFile, []byte("age-encryption.org/v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := te.run("rm", "ignored"); code == 0 {
+		t.Fatal("rm must refuse git-ignored untracked secret")
+	}
+	_ = os.Remove(ignoredFile)
+	_ = os.WriteFile(excludePath, nil, 0o600)
+
+	// 3. Staged-but-uncommitted secret refused.
+	stagedFile := filepath.Join(te.storeDir, "staged.age")
+	if err := os.WriteFile(stagedFile, []byte("age-encryption.org/v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRun(te.storeDir, "add", "--", "staged.age"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := te.run("rm", "staged"); code == 0 {
+		t.Fatal("rm must refuse staged-but-uncommitted secret")
+	}
+	_, _, _ = gitRun(te.storeDir, "rm", "-f", "--", "staged.age")
+
+	// 4. Case-insensitive FS check (macOS): untracked foo.age via rm FOO refused (Amendment 1).
+	if runtime.GOOS == "darwin" {
+		if err := os.WriteFile(filepath.Join(te.storeDir, "lower.age"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, _ := te.run("rm", "LOWER"); code == 0 {
+			t.Fatal("rm must refuse case-mismatched untracked secret")
+		}
+		_ = os.Remove(filepath.Join(te.storeDir, "lower.age"))
+	}
+
+	// 5. Store located inside a subdirectory of a parent git repo: untracked secret refused (Amendment 1).
+	parentRepo := t.TempDir()
+	if err := gitInit(parentRepo); err != nil {
+		t.Fatal(err)
+	}
+	subStore := filepath.Join(parentRepo, "substore")
+	if err := os.MkdirAll(subStore, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subStore, "foo.age"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origStore := te.env["BPASS_STORE_DIR"]
+	te.env["BPASS_STORE_DIR"] = subStore
+	if code, _, _ := te.run("rm", "foo"); code == 0 {
+		t.Fatal("rm must refuse untracked secret in subdirectory store")
+	}
+	te.env["BPASS_STORE_DIR"] = origStore
+
+	// 6. Committed secret removed cleanly even when an unrelated file is staged (warning + scoped commit).
+	unrel := filepath.Join(te.storeDir, "keep.txt")
+	if err := os.WriteFile(unrel, []byte("staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = gitRun(te.storeDir, "add", "--", "keep.txt")
+
+	_, stderr := te.mustRun("rm", "a/b/s1")
+	if !strings.Contains(stderr, "unrelated pending git changes") {
+		t.Fatalf("expected unrelated pending warning, got %q", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(te.storeDir, "a")); !os.IsNotExist(err) {
+		t.Fatal("empty parent dirs a/b should be pruned after rm")
+	}
+	st, _ := gitStatusPorcelain(te.storeDir)
+	if !strings.Contains(st, "A  keep.txt") {
+		t.Fatalf("rm swept unrelated staged file; status=%q", st)
+	}
+}
+
+func TestMvTrackedStagedAndUntracked(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	te.setEditorScript(`printf 'mv-secret\n' > "$1"`)
+	te.mustRun("edit", "old/dir/s1")
+
+	// Unrelated staged file must remain untouched across mv.
+	unrel := filepath.Join(te.storeDir, "keep.txt")
+	if err := os.WriteFile(unrel, []byte("staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = gitRun(te.storeDir, "add", "--", "keep.txt")
+
+	// 1. Tracked mv + prune empty source dirs.
+	te.mustRun("mv", "old/dir/s1", "new/dir/s2")
+	if _, err := os.Stat(filepath.Join(te.storeDir, "old")); !os.IsNotExist(err) {
+		t.Fatal("old empty parent dirs should be pruned")
+	}
+	stdout, _ := te.mustRun("show", "new/dir/s2")
+	if stdout != "mv-secret\n" {
+		t.Fatalf("moved secret content = %q", stdout)
+	}
+	st, _ := gitStatusPorcelain(te.storeDir)
+	if !strings.Contains(st, "A  keep.txt") {
+		t.Fatalf("mv swept unrelated staged file; status=%q", st)
+	}
+
+	// 2. Staged-but-never-committed secret mv (Amendment 2).
+	srcBytes, _ := os.ReadFile(filepath.Join(te.storeDir, "new", "dir", "s2.age"))
+	if err := os.WriteFile(filepath.Join(te.storeDir, "staged-src.age"), srcBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRun(te.storeDir, "add", "--", "staged-src.age"); err != nil {
+		t.Fatal(err)
+	}
+	te.mustRun("mv", "staged-src", "staged-dst")
+	st, _ = gitStatusPorcelain(te.storeDir)
+	if strings.Contains(st, "staged-src") || strings.Contains(st, "staged-dst") || !strings.Contains(st, "A  keep.txt") {
+		t.Fatalf("unexpected git status after staged mv: %q", st)
+	}
+
+	// 3. Untracked secret mv.
+	if err := os.WriteFile(filepath.Join(te.storeDir, "untracked-src.age"), srcBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	te.mustRun("mv", "untracked-src", "untracked-dst")
+	st, _ = gitStatusPorcelain(te.storeDir)
+	if strings.Contains(st, "untracked-dst") || !strings.Contains(st, "A  keep.txt") {
+		t.Fatalf("unexpected git status after untracked mv: %q", st)
+	}
+
+	// 4. Destination already exists refused.
+	if code, _, _ := te.run("mv", "new/dir/s2", "untracked-dst"); code == 0 {
+		t.Fatal("mv should refuse existing destination")
+	}
+}
+
+func TestGitPassthroughAndInheritedGitEnvStripped(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// Create a second unrelated git repo and export GIT_DIR/GIT_WORK_TREE pointing to it (Amendment 3).
+	otherRepo := t.TempDir()
+	if err := gitInit(otherRepo); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
+	t.Setenv("GIT_WORK_TREE", otherRepo)
+	t.Setenv("AGEDEBUG", "plugin")
+
+	te.setEditorScript(`printf 'isolated\n' > "$1"`)
+	te.mustRun("edit", "isolated-secret")
+
+	// Commit must land in storeDir, NOT otherRepo.
+	out, _ := te.mustRun("git", "log", "--oneline")
+	if !strings.Contains(out, "Save secret: isolated-secret") {
+		t.Fatalf("commit did not land in storeDir: %q", out)
+	}
+	if _, _, err := gitRun(otherRepo, "rev-parse", "HEAD"); err == nil {
+		t.Fatal("otherRepo unexpectedly received a commit despite GIT_DIR stripping")
+	}
+
+	// bpass git must return child exit code.
+	code, _, _ := te.run("git", "rev-parse", "--verify", "refs/heads/does-not-exist")
+	if code == 0 {
+		t.Fatal("expected nonzero exit code from failing git passthrough")
+	}
+}
