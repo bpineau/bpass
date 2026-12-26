@@ -224,6 +224,9 @@ func resolveSecretPath(storeDir, name string) (absPath, relPath string, err erro
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return "", "", fmt.Errorf("refusing symlink in secret path: %s", part)
 		}
+		if err := checkExactCase(filepath.Dir(cur), part); err != nil {
+			return "", "", fmt.Errorf("invalid secret name %q: %w", name, err)
+		}
 		if i < len(parts)-1 && !fi.IsDir() {
 			return "", "", fmt.Errorf("parent path %q is not a directory", part)
 		}
@@ -241,6 +244,24 @@ func resolveSecretPath(storeDir, name string) (absPath, relPath string, err erro
 		return "", "", fmt.Errorf("secret path %q resolves outside store root", name)
 	}
 	return target, relPath, nil
+}
+
+func checkExactCase(parentDir, wantName string) error {
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Name() == wantName {
+			return nil
+		}
+	}
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), wantName) {
+			return fmt.Errorf("path component %q differs only in case from existing %q", wantName, e.Name())
+		}
+	}
+	return nil
 }
 
 func checkNoSubdirRecipients(storeDir, name string) error {

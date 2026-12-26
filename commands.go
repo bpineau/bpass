@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"filippo.io/age"
 )
@@ -18,7 +20,24 @@ func (a *app) openStore() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return canonicalRoot(storeDir)
+	root, err := canonicalRoot(storeDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("store not found at %s (run 'bpass init' to create one)", storeDir)
+		}
+		return "", err
+	}
+	return root, nil
+}
+
+func (a *app) removeTempOrWarn(tmp *secretTemp) {
+	if tmp == nil || tmp.dir == "" {
+		return
+	}
+	dir := tmp.dir
+	if err := tmp.remove(); err != nil {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: WARNING: failed to remove temporary plaintext directory %s: %v (remove manually)\n", dir, err)
+	}
 }
 
 func (a *app) cmdInit(args []string) error {
@@ -99,7 +118,7 @@ func (a *app) cmdInit(args []string) error {
 	if err := gitInit(storeDir); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but git init failed: %v\n", idFile, storeDir, err)
 		backupReminder()
-		_, _ = fmt.Fprintln(a.stderr, "bpass: ERROR: fix git setup, then run 'bpass git init', configure user.name/user.email, and commit .age-recipients.")
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run 'git -C %s init', configure user.name/user.email, and commit .age-recipients.\n", storeDir)
 		return errSilent
 	}
 	sha, err := gitCommitPaths(storeDir, "Initialize bpass store", []string{".age-recipients"}, []string{".age-recipients"})
@@ -193,6 +212,9 @@ func (a *app) cmdShow(args []string) error {
 		return err
 	}
 	if _, err := checkNoSymlinkFile(absPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("secret %q not found", args[0])
+		}
 		return err
 	}
 	ct, err := readFileLimited(absPath, maxCiphertextSize)
@@ -230,6 +252,9 @@ func (a *app) cmdEdit(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkStoreGitRoot(root); err != nil {
+		return err
+	}
 	idFile, err := a.identityFile()
 	if err != nil {
 		return err
@@ -241,8 +266,13 @@ func (a *app) cmdEdit(args []string) error {
 	if err := checkNoSubdirRecipients(root, name); err != nil {
 		return err
 	}
-	if gitInMerge(root) {
-		return errors.New("git merge or cherry-pick in progress in store; resolve it before editing")
+	if op := gitInProgressOp(root); op != "" {
+		return fmt.Errorf("git %s in progress in store; resolve it before editing", op)
+	}
+
+	ed, err := prepareEditor(a)
+	if err != nil {
+		return err
 	}
 
 	tempBase, ramBacked, err := resolveTempBase(a.getenv)
@@ -297,21 +327,42 @@ func (a *app) cmdEdit(args []string) error {
 		return err
 	}
 
+	sigCh := make(chan os.Signal, 8)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+
 	tmp, err := newSecretTemp(tempBase, ramBacked, origPT, a.stderr)
 	if err != nil {
 		return err
 	}
 
-	termSig, editErr := runEditor(a, tmp.path)
-	if editErr != nil && termSig == nil {
-		_ = tmp.remove()
-		return fmt.Errorf("editor exited with error (%v); edits discarded", editErr)
+	select {
+	case sig := <-sigCh:
+		a.removeTempOrWarn(tmp)
+		return fmt.Errorf("interrupted by %v before opening editor", sig)
+	default:
 	}
 
 	preserveErr := func(reason string, cause error) error {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: %s: %v\n", reason, cause)
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: edited plaintext preserved for recovery at: %s\n", tmp.path)
 		return errSilent
+	}
+
+	termSig, editErr := ed.run(a, tmp.path, sigCh)
+	if editErr != nil && termSig == nil {
+		if crashSig := exitSignal(editErr); crashSig != nil {
+			edited, readErr := readFileLimited(tmp.path, maxSecretSize)
+			unchanged := readErr == nil && ((origCT == nil && len(edited) == 0) || (origCT != nil && bytes.Equal(edited, origPT)))
+			clear(edited)
+			if unchanged {
+				a.removeTempOrWarn(tmp)
+				return fmt.Errorf("editor terminated by signal %v; no changes", crashSig)
+			}
+			return preserveErr(fmt.Sprintf("editor terminated unexpectedly by signal %v", crashSig), editErr)
+		}
+		a.removeTempOrWarn(tmp)
+		return fmt.Errorf("editor exited with error (%v); edits discarded", editErr)
 	}
 
 	edited, err := readFileLimited(tmp.path, maxSecretSize)
@@ -321,7 +372,7 @@ func (a *app) cmdEdit(args []string) error {
 	defer clear(edited)
 
 	if (origCT == nil && len(edited) == 0) || (origCT != nil && bytes.Equal(edited, origPT)) {
-		_ = tmp.remove()
+		a.removeTempOrWarn(tmp)
 		if termSig != nil {
 			_, _ = fmt.Fprintf(a.stderr, "bpass: %s unchanged (interrupted by %v)\n", name, termSig)
 			return errSilent
@@ -361,7 +412,7 @@ func (a *app) cmdEdit(args []string) error {
 		return preserveErr("failed to save encrypted secret", err)
 	}
 
-	_ = tmp.remove()
+	a.removeTempOrWarn(tmp)
 
 	sha, err := gitCommitPaths(root, "Save secret: "+name, []string{relPath}, []string{relPath})
 	if err != nil {
@@ -382,15 +433,21 @@ func (a *app) cmdRm(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkStoreGitRoot(root); err != nil {
+		return err
+	}
 	absPath, relPath, err := resolveSecretPath(root, name)
 	if err != nil {
 		return err
 	}
 	if _, err := checkNoSymlinkFile(absPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("secret %q not found", name)
+		}
 		return err
 	}
-	if gitInMerge(root) {
-		return errors.New("git merge or cherry-pick in progress in store; resolve it before removing")
+	if op := gitInProgressOp(root); op != "" {
+		return fmt.Errorf("git %s in progress in store; resolve it before removing", op)
 	}
 
 	if !gitInIndex(root, relPath) {
@@ -434,6 +491,9 @@ func (a *app) cmdMv(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkStoreGitRoot(root); err != nil {
+		return err
+	}
 	oldAbs, oldRel, err := resolveSecretPath(root, oldName)
 	if err != nil {
 		return err
@@ -448,11 +508,14 @@ func (a *app) cmdMv(args []string) error {
 	if err := checkNoSubdirRecipients(root, newName); err != nil {
 		return err
 	}
-	if gitInMerge(root) {
-		return errors.New("git merge or cherry-pick in progress in store; resolve it before moving")
+	if op := gitInProgressOp(root); op != "" {
+		return fmt.Errorf("git %s in progress in store; resolve it before moving", op)
 	}
 
 	if _, err := checkNoSymlinkFile(oldAbs); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("secret %q not found", oldName)
+		}
 		return err
 	}
 	if _, err := os.Lstat(newAbs); err == nil {
@@ -497,6 +560,10 @@ func (a *app) cmdMv(args []string) error {
 func (a *app) cmdGit(args []string) int {
 	root, err := a.openStore()
 	if err != nil {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: %v\n", err)
+		return 1
+	}
+	if err := checkStoreGitRoot(root); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: %v\n", err)
 		return 1
 	}

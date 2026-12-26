@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"strings"
 )
 
@@ -62,13 +64,52 @@ func gitInit(storeDir string) error {
 	return nil
 }
 
-func gitInMerge(storeDir string) bool {
-	for _, ref := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD"} {
-		if _, _, err := gitRun(storeDir, "rev-parse", "-q", "--verify", ref); err == nil {
-			return true
+func checkStoreGitRoot(root string) error {
+	out, stderr, err := gitRun(root, "rev-parse", "--is-inside-work-tree", "--show-prefix")
+	if err != nil {
+		detail := firstNonEmpty(strings.TrimSpace(stderr), err.Error())
+		if strings.Contains(strings.ToLower(detail), "not a git repository") {
+			return fmt.Errorf("store at %s is not a git repository (%s); initialize git with 'git -C %s init'", root, detail, root)
+		}
+		return fmt.Errorf("failed to inspect git repository at %s: %s", root, detail)
+	}
+	inWorkTree, prefix, _ := strings.Cut(strings.TrimRight(out, "\r\n"), "\n")
+	if inWorkTree != "true" {
+		return fmt.Errorf("store at %s is not a git work tree; initialize git with 'git -C %s init'", root, root)
+	}
+	if strings.TrimSpace(prefix) != "" {
+		top, _, _ := gitRun(root, "rev-parse", "--show-toplevel")
+		if top = strings.TrimSpace(top); top != "" {
+			return fmt.Errorf("store at %s is not a git repository root (found parent repo at %s); initialize git with 'git -C %s init'", root, top, root)
+		}
+		return fmt.Errorf("store at %s is not a git repository root; initialize git with 'git -C %s init'", root, root)
+	}
+	return nil
+}
+
+func gitInProgressOp(storeDir string) string {
+	for _, item := range []struct{ ref, label string }{
+		{"MERGE_HEAD", "merge"},
+		{"CHERRY_PICK_HEAD", "cherry-pick"},
+		{"REVERT_HEAD", "revert"},
+	} {
+		if _, _, err := gitRun(storeDir, "rev-parse", "-q", "--verify", item.ref); err == nil {
+			return item.label
 		}
 	}
-	return false
+	for _, dir := range []string{"rebase-merge", "rebase-apply"} {
+		out, _, err := gitRun(storeDir, "rev-parse", "--git-path", dir)
+		if err == nil {
+			p := strings.TrimSpace(out)
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(storeDir, p)
+			}
+			if _, err := os.Stat(p); err == nil {
+				return "rebase"
+			}
+		}
+	}
+	return ""
 }
 
 func gitStatusPorcelain(storeDir string, paths ...string) (string, error) {
@@ -123,6 +164,11 @@ func gitPassthrough(a *app, storeDir string, args []string) int {
 	cmd.Stdout = a.stdout
 	cmd.Stderr = a.stderr
 	cmd.Env = gitEnv()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt)
+	defer signal.Stop(sigCh)
+
 	if err := cmd.Run(); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {

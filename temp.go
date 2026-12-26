@@ -98,7 +98,9 @@ func (t *secretTemp) remove() error {
 		}
 	}
 	err := os.RemoveAll(t.dir)
-	t.dir = ""
+	if err == nil {
+		t.dir = ""
+	}
 	return err
 }
 

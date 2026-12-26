@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -189,11 +188,14 @@ func vimHardeningArgs(kind editorKind) []string {
 	return append(args, "-n", "-i", "NONE", "--cmd", setCmd, "-c", setCmd)
 }
 
-func runEditor(a *app, tmpPath string) (os.Signal, error) {
-	if !a.isTerminal() {
-		return nil, errors.New("edit requires a terminal")
-	}
+type preparedEditor struct {
+	bin       string
+	args      []string
+	hardening []string
+	kind      editorKind
+}
 
+func prepareEditor(a *app) (*preparedEditor, error) {
 	words, err := splitShellWords(resolveEditorString(a.getenv))
 	if err != nil {
 		return nil, err
@@ -202,30 +204,43 @@ func runEditor(a *app, tmpPath string) (os.Signal, error) {
 	if _, err := exec.LookPath(edBin); err != nil {
 		return nil, fmt.Errorf("editor %q not found in PATH: %w", edBin, err)
 	}
-
 	kind := detectEditorKind(edBin)
-	hardening := vimHardeningArgs(kind)
-	if kind == editorUnknown {
-		_, _ = fmt.Fprintf(a.stderr, "bpass: note: editor %s not recognized as vim/nvim; no hardening flags added (editor must block until closed, e.g. \"code --wait\")\n", edBin)
+	return &preparedEditor{
+		bin:       edBin,
+		args:      edArgs,
+		hardening: vimHardeningArgs(kind),
+		kind:      kind,
+	}, nil
+}
+
+func exitSignal(err error) os.Signal {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return ws.Signal()
+		}
+	}
+	return nil
+}
+
+func (ed *preparedEditor) run(a *app, tmpPath string, sigCh <-chan os.Signal) (os.Signal, error) {
+	if ed.kind == editorUnknown {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: note: editor %s not recognized as vim/nvim; no hardening flags added (editor must block until closed, e.g. \"code --wait\")\n", ed.bin)
 	}
 
-	args := make([]string, 0, len(hardening)+len(edArgs)+1)
-	args = append(args, hardening...)
-	args = append(args, edArgs...)
+	args := make([]string, 0, len(ed.hardening)+len(ed.args)+1)
+	args = append(args, ed.hardening...)
+	args = append(args, ed.args...)
 	args = append(args, tmpPath)
 
-	cmd := exec.Command(edBin, args...)
+	cmd := exec.Command(ed.bin, args...)
 	cmd.Stdin = a.stdin
 	cmd.Stdout = a.stdout
 	cmd.Stderr = a.stderr
 	cmd.Env = stripEnv(os.Environ(), "AGEDEBUG")
 
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-
 	if err := cmd.Start(); err != nil {
-		signal.Stop(sigCh)
-		return nil, fmt.Errorf("failed to start editor %q: %w", edBin, err)
+		return nil, fmt.Errorf("failed to start editor %q: %w", ed.bin, err)
 	}
 
 	waitCh := make(chan error, 1)
@@ -237,7 +252,6 @@ func runEditor(a *app, tmpPath string) (os.Signal, error) {
 	var forwardTimer *time.Timer
 	var forwardCh <-chan time.Time
 	defer func() {
-		signal.Stop(sigCh)
 		if forwardTimer != nil {
 			forwardTimer.Stop()
 		}
@@ -253,14 +267,9 @@ func runEditor(a *app, tmpPath string) (os.Signal, error) {
 						termSig = sig
 					}
 				default:
-					if termSig == nil && err != nil {
-						var ee *exec.ExitError
-						if errors.As(err, &ee) {
-							if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-								if sig := ws.Signal(); sig == syscall.SIGHUP || sig == syscall.SIGTERM {
-									termSig = sig
-								}
-							}
+					if termSig == nil {
+						if sig := exitSignal(err); sig == syscall.SIGHUP || sig == syscall.SIGTERM {
+							termSig = sig
 						}
 					}
 					return termSig, err

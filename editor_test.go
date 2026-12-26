@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,6 +12,20 @@ import (
 	"testing"
 	"time"
 )
+
+func runEditorForTest(a *app, tmpPath string) (os.Signal, error) {
+	if !a.isTerminal() {
+		return nil, errors.New("edit requires a terminal")
+	}
+	ed, err := prepareEditor(a)
+	if err != nil {
+		return nil, err
+	}
+	sigCh := make(chan os.Signal, 8)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	return ed.run(a, tmpPath, sigCh)
+}
 
 func TestResolveEditorString(t *testing.T) {
 	t.Parallel()
@@ -145,7 +161,7 @@ printf 'edited-value\n' > "$1"
 		isTerminal: func() bool { return true },
 	}
 
-	sig, err := runEditor(a, tmpFile)
+	sig, err := runEditorForTest(a, tmpFile)
 	if err != nil || sig != nil {
 		t.Fatalf("runEditor failed: sig=%v err=%v", sig, err)
 	}
@@ -184,7 +200,7 @@ printf 'after-sigint\n' > "$1"
 		getenv:     mapGetenv(map[string]string{"BPASS_EDITOR": sigintEd}),
 		isTerminal: func() bool { return true },
 	}
-	sig, err := runEditor(a, tmp1)
+	sig, err := runEditorForTest(a, tmp1)
 	if err != nil || sig != nil {
 		t.Fatalf("SIGINT edit should complete normally: sig=%v err=%v", sig, err)
 	}
@@ -200,7 +216,7 @@ exit 1
 `)
 	tmp2 := filepath.Join(t.TempDir(), "secret")
 	a.getenv = mapGetenv(map[string]string{"BPASS_EDITOR": sighupEd})
-	sig, _ = runEditor(a, tmp2)
+	sig, _ = runEditorForTest(a, tmp2)
 	if sig != syscall.SIGHUP {
 		t.Fatalf("expected SIGHUP, got %v", sig)
 	}
@@ -218,7 +234,7 @@ wait "$spid"
 `)
 	tmp3 := filepath.Join(t.TempDir(), "secret")
 	a.getenv = mapGetenv(map[string]string{"BPASS_EDITOR": sigtermEd})
-	sig, _ = runEditor(a, tmp3)
+	sig, _ = runEditorForTest(a, tmp3)
 	if sig != syscall.SIGTERM {
 		t.Fatalf("expected SIGTERM, got %v", sig)
 	}

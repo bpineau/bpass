@@ -614,3 +614,349 @@ func TestGitPassthroughAndInheritedGitEnvStripped(t *testing.T) {
 		t.Fatal("expected nonzero exit code from failing git passthrough")
 	}
 }
+
+func TestEditSurvivesSecondSIGHUPDuringSave(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// Install a pre-commit hook that sends a second SIGHUP directly to this process
+	// during git commit (after the editor has already exited). With signal handling
+	// active for the full temp-file/save lifetime, bpass must survive and finish committing.
+	hookDir := t.TempDir()
+	hookPath := filepath.Join(hookDir, "pre-commit")
+	hookScript := fmt.Sprintf("#!/bin/sh\nkill -HUP %d\nexit 0\n", os.Getpid())
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRun(te.storeDir, "config", "core.hooksPath", hookDir); err != nil {
+		t.Fatal(err)
+	}
+
+	te.setEditorScript(`
+printf 'saved-across-double-hup\n' > "$1"
+kill -HUP "$PPID"
+exit 1
+`)
+	te.mustRun("edit", "hup/entry")
+
+	got, _ := te.mustRun("show", "hup/entry")
+	if got != "saved-across-double-hup\n" {
+		t.Fatalf("saved secret = %q, want %q", got, "saved-across-double-hup\n")
+	}
+	entries, _ := os.ReadDir(te.tmpDir)
+	if len(entries) != 0 {
+		t.Fatalf("temp dir should be removed after save, found %v", entries)
+	}
+}
+
+func TestEditNoTempFileDuringEditorProbeOrBadEditor(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// 1. Missing editor fails before prompting passphrase or creating any temp dir.
+	te.env["BPASS_EDITOR"] = "nonexistent-bpass-editor-bin-xyz"
+	prompts := 0
+	var outBuf, errBuf bytes.Buffer
+	a := &app{
+		stdin:      strings.NewReader(""),
+		stdout:     &outBuf,
+		stderr:     &errBuf,
+		getenv:     mapGetenv(te.env),
+		isTerminal: func() bool { return true },
+		prompter: func(string) ([]byte, error) {
+			prompts++
+			return []byte(te.pass), nil
+		},
+		scryptWork: 10,
+	}
+	if code := a.run([]string{"edit", "probe/test"}); code == 0 {
+		t.Fatal("expected failure for missing editor")
+	}
+	if prompts != 0 {
+		t.Fatalf("prompted %d times for missing editor, want 0", prompts)
+	}
+	if entries, _ := os.ReadDir(te.tmpDir); len(entries) != 0 {
+		t.Fatalf("temp dir should be empty on missing editor, found %v", entries)
+	}
+
+	// 2. Fake vim whose --version probe asserts NO temp file exists yet in BPASS_TMPDIR.
+	binDir := t.TempDir()
+	vimProbe := writeFakeBin(t, binDir, "vim", fmt.Sprintf(`
+if [ "$1" = "--version" ]; then
+  if [ -n "$(ls -A %q)" ]; then
+    echo "TEMP_EXISTS_DURING_PROBE" >&2
+    exit 1
+  fi
+  echo "VIM - Vi IMproved 9.2"
+  exit 0
+fi
+# Last argument is the temp file path.
+eval "target=\${$#}"
+printf 'probed-cleanly\n' > "$target"
+`, te.tmpDir))
+	te.env["BPASS_EDITOR"] = vimProbe
+	te.mustRun("edit", "probe/test")
+	if got, _ := te.mustRun("show", "probe/test"); got != "probed-cleanly\n" {
+		t.Fatalf("show = %q, want probed-cleanly", got)
+	}
+}
+
+func TestEditEditorCrashPreservesModifiedTemp(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'initial\n' > "$1"`)
+	te.mustRun("edit", "crash/test")
+
+	// 1. Editor crashes (SIGKILL) AFTER modifying temp file -> preserve temp file with loud recovery error.
+	te.setEditorScript(`
+printf 'unsaved-crash-work\n' > "$1"
+kill -KILL $$
+`)
+	code, _, stderr := te.run("edit", "crash/test")
+	if code == 0 || !strings.Contains(stderr, "terminated unexpectedly by signal") {
+		t.Fatalf("expected crash preservation error: code=%d stderr=%q", code, stderr)
+	}
+	var recoveryPath string
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if _, after, ok := strings.Cut(line, "preserved for recovery at: "); ok {
+			recoveryPath = strings.TrimSpace(after)
+		}
+	}
+	if recoveryPath == "" {
+		t.Fatalf("missing recovery path in stderr: %q", stderr)
+	}
+	data, err := os.ReadFile(recoveryPath)
+	if err != nil || string(data) != "unsaved-crash-work\n" {
+		t.Fatalf("preserved crash work = (%q, %v), want %q", string(data), err, "unsaved-crash-work\n")
+	}
+	_ = os.RemoveAll(filepath.Dir(recoveryPath))
+	// Original secret must remain untouched.
+	if got, _ := te.mustRun("show", "crash/test"); got != "initial\n" {
+		t.Fatalf("original secret altered on crash: %q", got)
+	}
+
+	// 2. Editor crashes (SIGKILL) WITHOUT modifying temp file -> temp dir removed cleanly.
+	te.setEditorScript(`kill -KILL $$`)
+	code, _, _ = te.run("edit", "crash/test")
+	if code == 0 {
+		t.Fatal("expected nonzero exit on unmodified crash")
+	}
+	if entries, _ := os.ReadDir(te.tmpDir); len(entries) != 0 {
+		t.Fatalf("temp dir should be removed on unmodified crash, found %v", entries)
+	}
+}
+
+func TestCaseMismatchOnCaseInsensitiveFS(t *testing.T) {
+	probeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(probeDir, "caseprobe"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(probeDir, "CASEPROBE")); err != nil {
+		t.Skip("filesystem is case-sensitive")
+	}
+
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'original-email\n' > "$1"`)
+	te.mustRun("edit", "email")
+
+	// edit EMAIL must fail BEFORE touching email.age or opening editor.
+	te.setEditorScript(`printf 'corrupted\n' > "$1"`)
+	if code, _, stderr := te.run("edit", "EMAIL"); code == 0 || !strings.Contains(stderr, "differs only in case") {
+		t.Fatalf("edit EMAIL should fail on case mismatch: code=%d stderr=%q", code, stderr)
+	}
+	if got, _ := te.mustRun("show", "email"); got != "original-email\n" {
+		t.Fatalf("email was overwritten: %q", got)
+	}
+	if st, _ := gitStatusPorcelain(te.storeDir); st != "" {
+		t.Fatalf("git status should remain clean, got %q", st)
+	}
+
+	// show EMAIL, rm EMAIL, mv email Email must all fail cleanly on case mismatch.
+	for _, cmd := range [][]string{{"show", "EMAIL"}, {"rm", "EMAIL"}, {"mv", "email", "Email"}} {
+		if code, _, stderr := te.run(cmd...); code == 0 || !strings.Contains(stderr, "differs only in case") {
+			t.Fatalf("%v should fail on case mismatch: code=%d stderr=%q", cmd, code, stderr)
+		}
+	}
+
+	// Case-mismatched BPASS_STORE_DIR (e.g. .../STORE pointing to .../store) must still work
+	// because checkStoreGitRoot uses git rev-parse --show-prefix rather than comparing path case.
+	te.env["BPASS_STORE_DIR"] = filepath.Join(filepath.Dir(te.storeDir), "STORE")
+	te.mustRun("git", "status")
+	te.setEditorScript(`printf 'updated-via-upper-store\n' > "$1"`)
+	te.mustRun("edit", "email")
+	if got, _ := te.mustRun("show", "email"); got != "updated-via-upper-store\n" {
+		t.Fatalf("show via case-mismatched store dir = %q", got)
+	}
+}
+
+func TestStoreMustBeGitRoot(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'secret-data\n' > "$1"`)
+	te.mustRun("edit", "entry")
+
+	recBytes, _ := os.ReadFile(filepath.Join(te.storeDir, ".age-recipients"))
+	ctBytes, _ := os.ReadFile(filepath.Join(te.storeDir, "entry.age"))
+
+	// 1. Store inside a parent git repo (no .git in store itself).
+	parentRepo := t.TempDir()
+	if err := gitInit(parentRepo); err != nil {
+		t.Fatal(err)
+	}
+	subStore := filepath.Join(parentRepo, "nested-store")
+	if err := os.MkdirAll(subStore, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subStore, ".age-recipients"), recBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subStore, "entry.age"), ctBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	te.env["BPASS_STORE_DIR"] = subStore
+	te.setEditorScript(`printf 'changed\n' > "$1"`)
+	for _, args := range [][]string{
+		{"edit", "entry"},
+		{"rm", "entry"},
+		{"mv", "entry", "moved"},
+		{"git", "status"},
+	} {
+		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "not a git repository root") {
+			t.Fatalf("%v in nested store should fail: code=%d stderr=%q", args, code, stderr)
+		}
+	}
+	// Verify parent repo got zero commits and mv did not move the file.
+	if _, _, err := gitRun(parentRepo, "rev-parse", "HEAD"); err == nil {
+		t.Fatal("parent repo unexpectedly received a commit")
+	}
+	if _, err := os.Stat(filepath.Join(subStore, "entry.age")); err != nil {
+		t.Fatalf("entry.age should remain untouched: %v", err)
+	}
+
+	// 2. Store with NO git repo anywhere above it: mutations refused, ls/show still work.
+	plainStore := t.TempDir()
+	if err := os.WriteFile(filepath.Join(plainStore, ".age-recipients"), recBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainStore, "entry.age"), ctBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	te.env["BPASS_STORE_DIR"] = plainStore
+	for _, args := range [][]string{{"edit", "entry"}, {"rm", "entry"}, {"mv", "entry", "moved"}, {"git", "status"}} {
+		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "not a git repository") || !strings.Contains(stderr, "git -C ") {
+			t.Fatalf("%v in non-git store should fail with git -C hint: code=%d stderr=%q", args, code, stderr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(plainStore, "entry.age")); err != nil {
+		t.Fatalf("mv should not have moved file before git root check: %v", err)
+	}
+	if out, _ := te.mustRun("show", "entry"); out != "secret-data\n" {
+		t.Fatalf("read-only show without .git failed: %q", out)
+	}
+
+	// 3. Missing git binary in PATH reports the exec error rather than claiming not a git repo.
+	te.env["BPASS_STORE_DIR"] = te.storeDir
+	t.Setenv("PATH", t.TempDir())
+	if code, _, stderr := te.run("git", "status"); code == 0 || strings.Contains(stderr, "not a git repository") || !strings.Contains(stderr, "failed to inspect git repository") {
+		t.Fatalf("missing git binary should report inspect/exec error: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestGitInProgressOpsBlockMutations(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'v1\n' > "$1"`)
+	te.mustRun("edit", "s1")
+
+	headSHA, _, _ := gitRun(te.storeDir, "rev-parse", "HEAD")
+	gitDir := filepath.Join(te.storeDir, ".git")
+
+	cases := []struct {
+		name  string
+		isDir bool
+		want  string
+	}{
+		{"MERGE_HEAD", false, "merge"},
+		{"CHERRY_PICK_HEAD", false, "cherry-pick"},
+		{"REVERT_HEAD", false, "revert"},
+		{"rebase-merge", true, "rebase"},
+		{"rebase-apply", true, "rebase"},
+	}
+
+	for _, tc := range cases {
+		p := filepath.Join(gitDir, tc.name)
+		if tc.isDir {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.WriteFile(p, []byte(headSHA), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, args := range [][]string{{"edit", "s1"}, {"rm", "s1"}, {"mv", "s1", "s2"}} {
+			if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("%v during %s: expected %q refusal, got code=%d stderr=%q", args, tc.name, tc.want, code, stderr)
+			}
+		}
+		_ = os.RemoveAll(p)
+	}
+}
+
+func TestEditFailedTempCleanupWarns(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 0500 directory permission checks")
+	}
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// Make the per-edit temp directory read-only inside the editor so tmp.remove() fails
+	// after atomic save succeeds.
+	var lockedDir string
+	dirRecord := filepath.Join(t.TempDir(), "locked.txt")
+	te.setEditorScript(fmt.Sprintf(`
+printf 'saved-with-locked-tmp\n' > "$1"
+d=$(dirname "$1")
+printf '%%s' "$d" > %q
+chmod 500 "$d"
+`, dirRecord))
+	t.Cleanup(func() {
+		if lockedDir != "" {
+			_ = os.Chmod(lockedDir, 0o700)
+			_ = os.RemoveAll(lockedDir)
+		}
+	})
+
+	_, stderr := te.mustRun("edit", "cleanup/test")
+	if b, err := os.ReadFile(dirRecord); err == nil {
+		lockedDir = string(b)
+	}
+	if !strings.Contains(stderr, "WARNING: failed to remove temporary plaintext directory") {
+		t.Fatalf("expected loud temp cleanup warning on stderr, got: %q", stderr)
+	}
+}
+
+func TestFriendlyNotFoundErrorsAndGitSIGINT(t *testing.T) {
+	te := newTestEnv(t)
+	// Missing store gives friendly message (not raw lstat).
+	if code, _, stderr := te.run("ls"); code == 0 || !strings.Contains(stderr, "store not found") {
+		t.Fatalf("missing store error = (code=%d, %q), want friendly store not found", code, stderr)
+	}
+
+	te.mustRun("init")
+	// Missing secret gives friendly message on show, rm, mv.
+	for _, args := range [][]string{{"show", "nope"}, {"rm", "nope"}, {"mv", "nope", "dest"}} {
+		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, `secret "nope" not found`) {
+			t.Fatalf("%v missing secret error = (code=%d, %q)", args, code, stderr)
+		}
+	}
+
+	// SIGINT during bpass git: child traps SIGINT, sends SIGINT to bpass, prints marker, exits 0.
+	script := fmt.Sprintf(`!sh -c 'trap "" INT; kill -INT %d; sleep 0.05; echo git-survived-sigint'`, os.Getpid())
+	stdout, _ := te.mustRun("git", "-c", "alias.sigtest="+script, "sigtest")
+	if !strings.Contains(stdout, "git-survived-sigint") {
+		t.Fatalf("bpass git did not wait cleanly through SIGINT: stdout=%q", stdout)
+	}
+}
