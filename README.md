@@ -61,7 +61,7 @@ Important notes:
   # If your distribution's age is older than v1.3/v1.4, point to age v1.4.0:
   export PASSAGE_AGE=/usr/local/bin/age
   ```
-- **Git binary attribute (`.gitattributes`)**: `bpass init` writes `*.age binary` in `.gitattributes` (matching `gopass`), and `edit`, `rm`, and `mv` refuse to operate unless `git check-attr text` reports `unset` for `.age` files. Without it, Git settings such as `core.autocrlf` or `* text=auto` can silently rewrite CRLF/LF bytes in small `.age` files and make them undecryptable. This also applies to existing `passage` stores, because `*.age diff=age` does not disable text conversion; add `*.age binary` (or `*.age -text`) to `.gitattributes`, run `bpass git add -- .gitattributes && bpass git add --renormalize .`, and commit so any previously converted blobs are repaired.
+- **Git binary attribute (`.gitattributes`)**: `bpass init` writes `*.age binary` in `.gitattributes` (matching `gopass`), and `edit`, `rm`, and `mv` refuse to operate unless `git check-attr text` reports `unset` for `.age` files. Without it, Git settings such as `core.autocrlf` or `* text=auto` can silently rewrite CRLF/LF bytes in small `.age` files and make them undecryptable. This also applies to existing `passage` stores, because `*.age diff=age` does not disable text conversion; add `*.age binary` (or `*.age -text`) to `.gitattributes` and commit it, then follow "Repairing converted `.age` files" below if `core.autocrlf` or `text=auto` was ever active.
 - **Do NOT run `passage git init`** on a shared store: it writes `*.age diff=age` into `.gitattributes` and configures a decrypting `diff.age.textconv` filter in `.git/config`.
 - **Prefer `bpass` or `gopass` for edits over `passage`**: `passage` writes ciphertext in place (`age -o`), whereas `bpass` and `gopass` write atomically via temp file + rename.
 - **`gopass` notes**:
@@ -120,3 +120,25 @@ Notes:
 - You only need to refresh your backups if you rotate the identity key or change its passphrase (not when adding or editing secrets).
 - Prefer an ASCII passphrase: non-ASCII accented characters can be encoded differently (NFC vs NFD) across keyboards or operating systems and cause decryption to fail.
 - Losing both the identity file/key and its passphrase permanently loses access to all encrypted secrets.
+
+### Repairing converted `.age` files
+
+If an existing store lacked `*.age binary` in `.gitattributes` while `core.autocrlf` or `* text=auto` was enabled, never run a bare `git add --renormalize`: on a checkout damaged by `core.autocrlf=true`, a bare renormalize commits the damaged working-tree files over the good blobs in `HEAD`.
+
+Instead, run this from the store root directory. It first commits `*.age binary`, restores any working-tree `.age` file whose `age` header line was converted to CRLF from `HEAD`, and only then renormalizes any commit-damaged blobs (where the working copy is intact and `HEAD` was altered by `core.autocrlf=input`):
+
+```sh
+(umask 077 &&
+ printf '\n*.age binary\n' >> .gitattributes &&
+ git add -- .gitattributes &&
+ git commit -q --only -m "Mark .age files as binary" -- .gitattributes &&
+ find . -path ./.git -prune -o -type f -name '*.age' -exec sh -c '
+   for f do
+     head -n 1 "$f" | grep -q "$(printf "\r")" || continue
+     git cat-file blob "HEAD:$f" > "$f.tmp" && mv "$f.tmp" "$f" || { rm -f "$f.tmp"; exit 1; }
+   done' _ {} + &&
+ git add --renormalize -- '*.age' &&
+ { git diff --cached --quiet -- '*.age' || git commit -q --only -m "Repair converted .age files" -- '*.age'; })
+```
+
+Note: if a secret was damaged in **both** `HEAD` and the working tree (for example committed under `core.autocrlf=input` and then checked out elsewhere under `core.autocrlf=true`), restore the good blob from an earlier commit in Git history or from an unaffected clone.

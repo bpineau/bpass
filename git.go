@@ -122,13 +122,12 @@ func gitInProgressOp(storeDir string) string {
 	return ""
 }
 
-func gitAttrText(storeDir, relPath string, repoOnly bool) (string, error) {
-	args := make([]string, 0, 8)
-	if repoOnly {
-		args = append(args, "-c", "core.attributesFile=/dev/null")
-	}
-	args = append(args, "--literal-pathspecs", "check-attr", "-z", "text", "--", relPath)
-	out, stderr, err := gitRun(storeDir, args...)
+func gitAttrText(storeDir, relPath string) (string, error) {
+	out, stderr, err := gitRun(
+		storeDir,
+		"-c", "core.attributesFile=/dev/null",
+		"--literal-pathspecs", "check-attr", "-z", "text", "--", relPath,
+	)
 	if err != nil {
 		return "", fmt.Errorf("git check-attr failed: %s", firstNonEmpty(strings.TrimSpace(stderr), err.Error()))
 	}
@@ -140,14 +139,14 @@ func gitAttrText(storeDir, relPath string, repoOnly bool) (string, error) {
 }
 
 func checkAgeBinaryAttr(root, relPath string) error {
-	val, err := gitAttrText(root, relPath, false)
+	val, err := gitAttrText(root, relPath)
 	if err != nil {
 		return err
 	}
 	if val != "unset" {
 		attrFile := filepath.Join(root, ".gitattributes")
 		return fmt.Errorf(
-			"git text conversion is not disabled for .age files (attribute text=%s); this can silently corrupt encrypted secrets under core.autocrlf or text=auto.\nFix: printf '\\n*.age binary\\n' >> %q && bpass git add -- .gitattributes && bpass git add --renormalize . && bpass git commit -m \"Mark .age files as binary\"",
+			"git text conversion is not disabled for .age files (attribute text=%s); this can silently corrupt encrypted secrets under core.autocrlf or text=auto\nFix: printf '\\n*.age binary\\n' >> %q && bpass git add -- .gitattributes && bpass git commit -m \"Mark .age files as binary\"\nIf core.autocrlf or text=auto was previously enabled, see README section \"Repairing converted .age files\"",
 			val, attrFile,
 		)
 	}
@@ -167,14 +166,27 @@ func gitBlobMatchesHEAD(storeDir, relPath string) (bool, error) {
 	return disk != "" && disk == strings.TrimSpace(headHash), nil
 }
 
-func ensureAgeBinaryGitAttributes(storeDir string) error {
-	if val, err := gitAttrText(storeDir, "secret.age", true); err == nil && val == "unset" {
-		return nil
+func hasPortableAgeAttrRule(data []byte) bool {
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "*.age binary" || trimmed == "*.age -text" {
+			return true
+		}
 	}
+	return false
+}
+
+func ensureAgeBinaryGitAttributes(storeDir string) error {
 	attrPath := filepath.Join(storeDir, ".gitattributes")
-	var existing []byte
-	if data, err := readRegularNoFollow(attrPath, maxCiphertextSize, false); err == nil {
-		existing = data
+	existing, err := readRegularNoFollow(attrPath, maxCiphertextSize, false)
+	if err == nil {
+		if hasPortableAgeAttrRule(existing) {
+			rootVal, err1 := gitAttrText(storeDir, "secret.age")
+			subVal, err2 := gitAttrText(storeDir, "sub/secret.age")
+			if err1 == nil && err2 == nil && rootVal == "unset" && subVal == "unset" {
+				return nil
+			}
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("failed to read existing .gitattributes: %w", err)
 	}

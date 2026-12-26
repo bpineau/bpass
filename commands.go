@@ -504,7 +504,7 @@ func (a *app) cmdRm(args []string) error {
 		return err
 	}
 	if !blobMatches {
-		return fmt.Errorf("refusing to remove %s: committed git blob does not match on-disk file (run 'bpass git add --renormalize .' and commit first)", name)
+		return fmt.Errorf("refusing to remove %s: committed git blob does not match on-disk file (see README section \"Repairing converted .age files\" before removing)", name)
 	}
 	if st, err := gitStatusPorcelain(root); err == nil && st != "" {
 		_, _ = fmt.Fprintln(a.stderr, "bpass: warning: store has unrelated pending git changes")

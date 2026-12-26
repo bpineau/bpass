@@ -1169,7 +1169,7 @@ func TestGitAttributesAutocrlfCloneAndCommit(t *testing.T) {
 		}
 
 		cloneDir := filepath.Join(t.TempDir(), "clone")
-		cmd := exec.Command("git", "-c", "core.autocrlf=true", "clone", te.storeDir, cloneDir)
+		cmd := exec.Command("git", "-c", "core.autocrlf=true", "clone", "--template=", te.storeDir, cloneDir)
 		cmd.Env = gitEnv()
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git clone failed: %v\n%s", err, string(out))
@@ -1432,12 +1432,13 @@ func TestGitAttributesGuardRefusesMissingAttribute(t *testing.T) {
 	attrPath := filepath.Join(te.storeDir, ".gitattributes")
 
 	// Missing .gitattributes (removed from both worktree and index) -> refused on edit, rm, mv.
+	_ = os.Remove(filepath.Join(te.storeDir, ".git", "info", "attributes"))
 	if _, _, err := gitRun(te.storeDir, "rm", "-f", "--", ".gitattributes"); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"edit", "guarded/entry"}, {"rm", "guarded/entry"}, {"mv", "guarded/entry", "guarded/moved"}} {
-		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "git text conversion is not disabled") || !strings.Contains(stderr, "*.age binary") || !strings.Contains(stderr, "--renormalize") {
-			t.Fatalf("%v without .gitattributes: expected refusal with fix+renormalize hint, got code=%d stderr=%q", args, code, stderr)
+		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "git text conversion is not disabled") || !strings.Contains(stderr, "*.age binary") || strings.Contains(stderr, "--renormalize") {
+			t.Fatalf("%v without .gitattributes: expected refusal with safe attribute-only fix hint (no bare --renormalize), got code=%d stderr=%q", args, code, stderr)
 		}
 	}
 
@@ -1488,6 +1489,7 @@ func TestRmRefusesStaleAlteredBlobUntilRenormalized(t *testing.T) {
 	te := newTestEnv(t)
 	te.mustRun("init")
 
+	_ = os.Remove(filepath.Join(te.storeDir, ".git", "info", "attributes"))
 	if _, _, err := gitRun(te.storeDir, "rm", "-f", "--", ".gitattributes"); err != nil {
 		t.Fatal(err)
 	}
@@ -1495,6 +1497,10 @@ func TestRmRefusesStaleAlteredBlobUntilRenormalized(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := gitRun(te.storeDir, "config", "core.autocrlf", "input"); err != nil {
+		t.Fatal(err)
+	}
+	// Isolate test from any host-global core.attributesFile setting *.age binary.
+	if _, _, err := gitRun(te.storeDir, "config", "core.attributesFile", "/dev/null"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1535,9 +1541,14 @@ func TestRmRefusesStaleAlteredBlobUntilRenormalized(t *testing.T) {
 		t.Fatalf("working copy should still exist after rm refusal: %v", err)
 	}
 
-	// Renormalize and commit repairs the blob; rm now succeeds.
-	te.mustRun("git", "add", "--renormalize", ".")
-	te.mustRun("git", "commit", "-m", "Renormalize binary blobs")
+	// Running the exact README repair recipe repairs the commit-damaged blob; rm now succeeds.
+	repairScript := extractReadmeShellBlock(t, "### Repairing converted `.age` files")
+	repairCmd := exec.Command("sh", "-c", repairScript)
+	repairCmd.Dir = te.storeDir
+	repairCmd.Env = gitEnv()
+	if out, err := repairCmd.CombinedOutput(); err != nil {
+		t.Fatalf("repair recipe failed on commit-damaged store: %v\n%s", err, string(out))
+	}
 
 	blobCmd := exec.Command("git", "-C", te.storeDir, "cat-file", "blob", "HEAD:damaged.age")
 	blobCmd.Env = gitEnv()
@@ -1546,10 +1557,310 @@ func TestRmRefusesStaleAlteredBlobUntilRenormalized(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(repaired, crlfBytes) {
-		t.Fatalf("blob was not repaired by --renormalize: len=%d want=%d", len(repaired), len(crlfBytes))
+		t.Fatalf("blob was not repaired by recipe: len=%d want=%d", len(repaired), len(crlfBytes))
 	}
 
 	te.mustRun("rm", "damaged")
+}
+
+func extractReadmeShellBlock(t *testing.T, heading string) string {
+	t.Helper()
+	data, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("read README.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(data), heading)
+	if !ok {
+		t.Fatalf("heading %q not found in README.md", heading)
+	}
+	_, afterFence, ok := strings.Cut(after, "```sh\n")
+	if !ok {
+		t.Fatalf("sh code block not found after %q", heading)
+	}
+	block, _, ok := strings.Cut(afterFence, "\n```")
+	if !ok {
+		t.Fatalf("unterminated sh code block after %q", heading)
+	}
+	return block
+}
+
+func TestCheckoutAutocrlfDamagePreservesHeadAndRepairs(t *testing.T) {
+	// Reproduce checkout-direction damage: 20 real secrets committed without .gitattributes
+	// (including a directory containing a space), cloned with core.autocrlf=true.
+	// 1. Applying the attribute-only Fix command must leave ALL HEAD blobs intact (0 damaged).
+	// 2. If restoring a file fails (non-writable directory), the README repair recipe aborts
+	//    non-zero and leaves ALL HEAD blobs intact (never commits damaged working copies).
+	// 3. Running the README repair recipe on a writable clone restores all checkout-damaged
+	//    working copies so every secret decrypts on disk and in HEAD with clean git status.
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// Simulate legacy store without .gitattributes.
+	_ = os.Remove(filepath.Join(te.storeDir, ".git", "info", "attributes"))
+	if _, _, err := gitRun(te.storeDir, "rm", "-f", "--", ".gitattributes"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRun(te.storeDir, "commit", "-q", "-m", "drop gitattributes"); err != nil {
+		t.Fatal(err)
+	}
+
+	idCT, err := os.ReadFile(te.idFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idPT, err := decryptIdentityBytes(idCT, []byte(te.pass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := parsePQIdentities(idPT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := ids[0].Recipient()
+
+	type entry struct {
+		name string
+		val  string
+	}
+	var entries []entry
+	for i := 1; i <= 20; i++ {
+		name := fmt.Sprintf("my dir/s%02d", i)
+		val := fmt.Sprintf("checkout-secret-%02d\n", i)
+		entries = append(entries, entry{name, val})
+		ct, err := encryptSecret([]byte(val), []*age.HybridRecipient{rec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(te.storeDir, filepath.FromSlash(name+".age"))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, ct, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := gitRun(te.storeDir, "add", "--", "."); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRun(te.storeDir, "commit", "-q", "-m", "add 20 secrets without gitattributes"); err != nil {
+		t.Fatal(err)
+	}
+
+	makeDamagedClone := func(t *testing.T) string {
+		t.Helper()
+		cloneDir := filepath.Join(t.TempDir(), "clone")
+		cloneCmd := exec.Command("git", "-c", "core.autocrlf=true", "-c", "core.attributesFile=/dev/null", "clone", "--template=", te.storeDir, cloneDir)
+		cloneCmd.Env = gitEnv()
+		if out, err := cloneCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git clone failed: %v\n%s", err, string(out))
+		}
+		if _, _, err := gitRun(cloneDir, "config", "core.autocrlf", "true"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := gitRun(cloneDir, "config", "core.attributesFile", "/dev/null"); err != nil {
+			t.Fatal(err)
+		}
+		damagedOnDisk := 0
+		for _, e := range entries {
+			diskBytes, err := os.ReadFile(filepath.Join(cloneDir, filepath.FromSlash(e.name+".age")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decryptSecret(diskBytes, ids); err != nil {
+				damagedOnDisk++
+			}
+		}
+		if damagedOnDisk == 0 {
+			t.Fatal("expected at least one secret to be CRLF-damaged on checkout with core.autocrlf=true")
+		}
+		return cloneDir
+	}
+
+	assertHeadIntact := func(t *testing.T, repoDir string) {
+		t.Helper()
+		for _, e := range entries {
+			blobCmd := exec.Command("git", "-C", repoDir, "cat-file", "blob", "HEAD:./"+e.name+".age")
+			blobCmd.Env = gitEnv()
+			blob, err := blobCmd.Output()
+			if err != nil {
+				t.Fatalf("cat-file %s: %v", e.name, err)
+			}
+			pt, err := decryptSecret(blob, ids)
+			if err != nil || string(pt) != e.val {
+				t.Fatalf("HEAD blob %s damaged: pt=%q err=%v", e.name, string(pt), err)
+			}
+		}
+	}
+
+	repairScript := extractReadmeShellBlock(t, "### Repairing converted `.age` files")
+
+	// Step 1: Attribute-only Fix leaves all HEAD blobs intact.
+	clone1 := makeDamagedClone(t)
+	if err := os.WriteFile(filepath.Join(clone1, ".gitattributes"), []byte("\n*.age binary\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	teClone1 := *te
+	teClone1.storeDir = clone1
+	teClone1.env = map[string]string{
+		"HOME":                te.env["HOME"],
+		"BPASS_STORE_DIR":     clone1,
+		"BPASS_IDENTITY_FILE": te.idFile,
+		"BPASS_TMPDIR":        te.tmpDir,
+	}
+	teClone1.mustRun("git", "add", "--", ".gitattributes")
+	teClone1.mustRun("git", "commit", "-q", "-m", "Mark .age files as binary")
+	assertHeadIntact(t, clone1)
+
+	// Step 2: If restoring fails (non-writable directory), the README repair recipe exits
+	// non-zero and leaves ALL HEAD blobs intact (must NOT commit damaged working copies).
+	if os.Geteuid() != 0 {
+		cloneLocked := makeDamagedClone(t)
+		lockedSub := filepath.Join(cloneLocked, "my dir")
+		if err := os.Chmod(lockedSub, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedSub, 0o700) })
+
+		failCmd := exec.Command("sh", "-c", repairScript)
+		failCmd.Dir = cloneLocked
+		failCmd.Env = gitEnv()
+		if err := failCmd.Run(); err == nil {
+			t.Fatal("expected README repair recipe to exit non-zero when directory is non-writable")
+		}
+		assertHeadIntact(t, cloneLocked)
+	}
+
+	// Step 3: Exact README repair recipe on a writable checkout-damaged clone repairs all 20
+	// secrets on disk AND in HEAD with clean git status.
+	clone2 := makeDamagedClone(t)
+	repairCmd := exec.Command("sh", "-c", repairScript)
+	repairCmd.Dir = clone2
+	repairCmd.Env = gitEnv()
+	if out, err := repairCmd.CombinedOutput(); err != nil {
+		t.Fatalf("README repair recipe failed on checkout-damaged store: %v\n%s", err, string(out))
+	}
+
+	teClone2 := *te
+	teClone2.storeDir = clone2
+	teClone2.env = map[string]string{
+		"HOME":                te.env["HOME"],
+		"BPASS_STORE_DIR":     clone2,
+		"BPASS_IDENTITY_FILE": te.idFile,
+		"BPASS_TMPDIR":        te.tmpDir,
+	}
+	for _, e := range entries {
+		if got, _ := teClone2.mustRun("show", e.name); got != e.val {
+			t.Fatalf("repaired secret %s = %q, want %q", e.name, got, e.val)
+		}
+	}
+	assertHeadIntact(t, clone2)
+	if st, err := gitStatusPorcelain(clone2); err != nil || st != "" {
+		t.Fatalf("expected clean git status after repair recipe, got (%q, %v)", st, err)
+	}
+}
+
+func TestGitAttributesIsolatedFromGlobalAndTemplate(t *testing.T) {
+	// 1. GIT_TEMPLATE_DIR with info/attributes setting *.age binary must not crash init
+	// or skip creating a portable repo .gitattributes.
+	t.Run("template_info_attributes", func(t *testing.T) {
+		tmplDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(tmplDir, "info"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmplDir, "info", "attributes"), []byte("*.age binary\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_TEMPLATE_DIR", tmplDir)
+
+		te := newTestEnv(t)
+		te.mustRun("init")
+
+		attrBytes, err := os.ReadFile(filepath.Join(te.storeDir, ".gitattributes"))
+		if err != nil {
+			t.Fatalf(".gitattributes was not created under GIT_TEMPLATE_DIR: %v", err)
+		}
+		if !strings.Contains(string(attrBytes), "*.age binary") {
+			t.Fatalf(".gitattributes missing '*.age binary': %q", string(attrBytes))
+		}
+	})
+
+	// 1b. GIT_TEMPLATE_DIR with info/attributes AND an existing .gitattributes without a *.age rule:
+	// init must still append *.age binary so clones inherit portable protection.
+	t.Run("template_info_attributes_with_existing_gitattributes", func(t *testing.T) {
+		tmplDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(tmplDir, "info"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmplDir, "info", "attributes"), []byte("*.age binary\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_TEMPLATE_DIR", tmplDir)
+
+		te := newTestEnv(t)
+		if err := os.MkdirAll(te.storeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		attrPath := filepath.Join(te.storeDir, ".gitattributes")
+		if err := os.WriteFile(attrPath, []byte("*.md text\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		te.mustRun("init")
+
+		got, err := os.ReadFile(attrPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "*.md text\n*.age binary\n" {
+			t.Fatalf(".gitattributes = %q, want %q", string(got), "*.md text\n*.age binary\n")
+		}
+	})
+
+	// 2. Pre-existing anchored "/*.age binary" only covers root, not nested secrets:
+	// init must still append "*.age binary" so nested edits work.
+	t.Run("anchored_root_only_rule", func(t *testing.T) {
+		te := newTestEnv(t)
+		if err := os.MkdirAll(te.storeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		attrPath := filepath.Join(te.storeDir, ".gitattributes")
+		if err := os.WriteFile(attrPath, []byte("/*.age binary\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		te.mustRun("init")
+
+		te.setEditorScript(`printf 'nested-ok\n' > "$1"`)
+		te.mustRun("edit", "sub/nested")
+		if got, _ := te.mustRun("show", "sub/nested"); got != "nested-ok\n" {
+			t.Fatalf("show sub/nested = %q", got)
+		}
+	})
+
+	// 3. Host-global core.attributesFile with *.age binary must NOT satisfy checkAgeBinaryAttr
+	// when the store repository itself lacks .gitattributes.
+	t.Run("global_attributes_do_not_mask_missing_repo_attr", func(t *testing.T) {
+		globalAttr := filepath.Join(t.TempDir(), "global.gitattributes")
+		if err := os.WriteFile(globalAttr, []byte("*.age binary\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		if err := os.WriteFile(globalCfg, fmt.Appendf(nil, "[core]\n\tattributesFile = %s\n", globalAttr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+		te := newTestEnv(t)
+		te.mustRun("init")
+		te.setEditorScript(`printf 'v1\n' > "$1"`)
+		te.mustRun("edit", "item")
+
+		_ = os.Remove(filepath.Join(te.storeDir, ".git", "info", "attributes"))
+		if _, _, err := gitRun(te.storeDir, "rm", "-f", "--", ".gitattributes"); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := te.run("edit", "item"); code == 0 || !strings.Contains(stderr, "git text conversion is not disabled") {
+			t.Fatalf("expected refusal despite global attributesFile, got code=%d stderr=%q", code, stderr)
+		}
+	})
 }
 
 func TestEditDeletedTempFileDoesNotClaimPreserved(t *testing.T) {
