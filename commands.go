@@ -132,12 +132,17 @@ func (a *app) cmdInit(args []string) error {
 	if err := gitInit(storeDir); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but git init failed: %v\n", idFile, storeDir, err)
 		backupReminder()
-		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run 'git -C %q init', configure user.name/user.email, and commit .age-recipients.\n", storeDir)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run 'git -C %q init', ensure '*.age binary' is in .gitattributes, configure user.name/user.email, and commit .age-recipients and .gitattributes.\n", storeDir)
 		return errSilent
 	}
-	sha, err := gitCommitPaths(storeDir, "Initialize bpass store", []string{".age-recipients"}, []string{".age-recipients"})
+	if err := ensureAgeBinaryGitAttributes(storeDir); err != nil {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but writing .gitattributes failed: %v\n", idFile, storeDir, err)
+		backupReminder()
+		return errSilent
+	}
+	sha, err := gitCommitPaths(storeDir, "Initialize bpass store", []string{".age-recipients", ".gitattributes"}, []string{".age-recipients", ".gitattributes"})
 	if err != nil {
-		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but git commit failed: %v\n", idFile, storeDir, err)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients, .gitattributes) WERE created, but git commit failed: %v\n", idFile, storeDir, err)
 		backupReminder()
 		_, _ = fmt.Fprintln(a.stderr, "bpass: ERROR: configure your git identity (user.name / user.email), then run 'bpass git commit -m \"Initialize bpass store\"'.")
 		return errSilent
@@ -274,6 +279,9 @@ func (a *app) cmdEdit(args []string) error {
 	if err := checkNoSubdirRecipients(root, name); err != nil {
 		return err
 	}
+	if err := checkAgeBinaryAttr(root, relPath); err != nil {
+		return err
+	}
 	if op := gitInProgressOp(root); op != "" {
 		return fmt.Errorf("git %s in progress in store; resolve it before editing", op)
 	}
@@ -327,8 +335,6 @@ func (a *app) cmdEdit(args []string) error {
 	} else {
 		origCT = nil
 	}
-	// Release decrypted private identities before launching the editor.
-	ids = nil
 
 	sigCh := make(chan os.Signal, 8)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
@@ -348,7 +354,11 @@ func (a *app) cmdEdit(args []string) error {
 
 	preserveErr := func(reason string, cause error) error {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: %s: %v\n", reason, cause)
-		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: edited plaintext preserved for recovery at: %s\n", tmp.path)
+		if _, statErr := os.Lstat(tmp.path); statErr == nil {
+			_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: edited plaintext preserved for recovery at: %s\n", tmp.path)
+		} else if errors.Is(statErr, os.ErrNotExist) {
+			a.removeTempOrWarn(tmp)
+		}
 		return errSilent
 	}
 
@@ -397,6 +407,9 @@ func (a *app) cmdEdit(args []string) error {
 	if op := gitInProgressOp(root); op != "" {
 		return preserveErr("git state changed during edit", fmt.Errorf("git %s in progress in store", op))
 	}
+	if err := checkAgeBinaryAttr(root, relPath); err != nil {
+		return preserveErr("git attributes changed during edit", err)
+	}
 	if origCT == nil {
 		if _, err := os.Lstat(absPath); !errors.Is(err, os.ErrNotExist) {
 			return preserveErr("concurrent modification detected", errors.New("secret was created while editing"))
@@ -408,10 +421,26 @@ func (a *app) cmdEdit(args []string) error {
 		}
 	}
 
-	newCT, err := encryptSecret(edited, fileRecs)
+	enc := a.encryptFn
+	if enc == nil {
+		enc = encryptSecret
+	}
+	newCT, err := enc(edited, fileRecs)
 	if err != nil {
 		return preserveErr("encryption failed", err)
 	}
+	for i, id := range ids {
+		verified, err := decryptSecret(newCT, []*age.HybridIdentity{id})
+		if err != nil {
+			return preserveErr(fmt.Sprintf("post-encryption self-check failed for identity #%d", i+1), err)
+		}
+		ok := bytes.Equal(verified, edited)
+		clear(verified)
+		if !ok {
+			return preserveErr(fmt.Sprintf("post-encryption self-check mismatch for identity #%d", i+1), errors.New("decrypted bytes differ from edited plaintext"))
+		}
+	}
+	ids = nil
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return preserveErr("failed to create secret directory", err)
 	}
@@ -453,6 +482,9 @@ func (a *app) cmdRm(args []string) error {
 		}
 		return err
 	}
+	if err := checkAgeBinaryAttr(root, relPath); err != nil {
+		return err
+	}
 	if op := gitInProgressOp(root); op != "" {
 		return fmt.Errorf("git %s in progress in store; resolve it before removing", op)
 	}
@@ -466,6 +498,13 @@ func (a *app) cmdRm(args []string) error {
 	}
 	if targetStatus != "" {
 		return fmt.Errorf("refusing to remove %s: secret has uncommitted changes in git", name)
+	}
+	blobMatches, err := gitBlobMatchesHEAD(root, relPath)
+	if err != nil {
+		return err
+	}
+	if !blobMatches {
+		return fmt.Errorf("refusing to remove %s: committed git blob does not match on-disk file (run 'bpass git add --renormalize .' and commit first)", name)
 	}
 	if st, err := gitStatusPorcelain(root); err == nil && st != "" {
 		_, _ = fmt.Fprintln(a.stderr, "bpass: warning: store has unrelated pending git changes")
@@ -513,6 +552,12 @@ func (a *app) cmdMv(args []string) error {
 		return err
 	}
 	if err := checkNoSubdirRecipients(root, newName); err != nil {
+		return err
+	}
+	if err := checkAgeBinaryAttr(root, oldRel); err != nil {
+		return err
+	}
+	if err := checkAgeBinaryAttr(root, newRel); err != nil {
 		return err
 	}
 	if op := gitInProgressOp(root); op != "" {

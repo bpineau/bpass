@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"filippo.io/age"
 	"golang.org/x/term"
 )
 
@@ -19,6 +20,7 @@ type app struct {
 	isTerminal func() bool
 	prompter   func(prompt string) ([]byte, error)
 	scryptWork int
+	encryptFn  func([]byte, []*age.HybridRecipient) ([]byte, error)
 }
 
 func defaultApp() *app {

@@ -48,7 +48,7 @@ Important notes:
 - These flags do **not** prevent Neovim/Vim plugins (LSPs, AI assistants, fuzzy pickers) from reading open buffers, nor prevent an `init.vim`/`.vimrc` that explicitly sets `modeline` from running a file modeline on load. Prefer `BPASS_EDITOR="nvim --clean"` or `BPASS_EDITOR="nvim -u $HOME/.config/nvim/secrets.lua"`.
 - In quoted strings, expand `$HOME` in your shell rather than embedding a literal `~`.
 - If the first word of your editor command is not recognized as Vim/Neovim (for example `env ... nvim`, `nano`, or a wrapper script), `bpass` prints a notice on `stderr` and adds no hardening flags. Any custom editor or wrapper script must block in the foreground until closed (for example `code --wait`).
-- On `SIGHUP`, `SIGTERM`, or `SIGQUIT` during `edit` (such as an SSH disconnect or `Ctrl-\`), `bpass` waits for the editor to exit and saves/commits changes only if they were already written to the temporary file (for example via `:w`). If the editor crashes via another signal (such as `SIGKILL` or `SIGSEGV`) after `:w`, `bpass` preserves the modified temporary file and prints its recovery path instead of deleting it (note: if Neovim alone is killed with `SIGTERM`, it exits with status 1, which is indistinguishable from `:cq` and discards edits; a terminal hangup or `SIGTERM` sent to `bpass` saves `:w` edits). If a crash or `SIGKILL` leaves a `bpass-<pid>-*` directory behind, subsequent `bpass` commands warn on `stderr` with the exact recovery path.
+- On `SIGHUP`, `SIGTERM`, or `SIGQUIT` during `edit` (such as an SSH disconnect or `Ctrl-\`), `bpass` waits for the editor to exit and saves/commits changes only if they were already written to the temporary file (for example via `:w`). If the editor crashes via another signal (such as `SIGKILL` or `SIGSEGV`) after `:w`, `bpass` preserves the modified temporary file and prints its recovery path instead of deleting it (note: if Neovim alone is killed with `SIGTERM`, it exits with status 1, which is indistinguishable from `:cq` and discards edits; a terminal hangup or `SIGTERM` sent to `bpass` saves `:w` edits). If a crash or `SIGKILL` leaves a `bpass-<pid>-*` directory behind, subsequent `bpass` commands warn on `stderr` with the exact recovery path. On Linux, `systemd-logind` defaults to `RemoveIPC=yes`, which can clean `/dev/shm` when you completely log out of all sessions: copy any preserved recovery file out of `/dev/shm` before logging out.
 
 ## Interoperability (`gopass`, `passage`, `age` v1.4.0)
 
@@ -61,6 +61,7 @@ Important notes:
   # If your distribution's age is older than v1.3/v1.4, point to age v1.4.0:
   export PASSAGE_AGE=/usr/local/bin/age
   ```
+- **Git binary attribute (`.gitattributes`)**: `bpass init` writes `*.age binary` in `.gitattributes` (matching `gopass`), and `edit`, `rm`, and `mv` refuse to operate unless `git check-attr text` reports `unset` for `.age` files. Without it, Git settings such as `core.autocrlf` or `* text=auto` can silently rewrite CRLF/LF bytes in small `.age` files and make them undecryptable. This also applies to existing `passage` stores, because `*.age diff=age` does not disable text conversion; add `*.age binary` (or `*.age -text`) to `.gitattributes`, run `bpass git add -- .gitattributes && bpass git add --renormalize .`, and commit so any previously converted blobs are repaired.
 - **Do NOT run `passage git init`** on a shared store: it writes `*.age diff=age` into `.gitattributes` and configures a decrypting `diff.age.textconv` filter in `.git/config`.
 - **Prefer `bpass` or `gopass` for edits over `passage`**: `passage` writes ciphertext in place (`age -o`), whereas `bpass` and `gopass` write atomically via temp file + rename.
 - **`gopass` notes**:
@@ -83,23 +84,39 @@ Important notes:
 
 ### Change identity passphrase without writing the private key in clear to disk
 
-Verify `age` is v1.4.0 first (`age --version`):
+Verify `age` is v1.4.0 first (`age --version`), and set `secret` to an existing secret name in your store:
 
 ```sh
-(umask 077
- key=$(age -d ~/.config/gopass/age/identities) &&
- printf '%s\n' "$key" | age -p -o ~/.config/gopass/age/identities.new)
-# Verify decryption of an existing secret before replacing:
-BPASS_IDENTITY_FILE=~/.config/gopass/age/identities.new bpass show <name> > /dev/null
-mv ~/.config/gopass/age/identities.new ~/.config/gopass/age/identities
+id="${XDG_CONFIG_HOME:-$HOME/.config}/gopass/age/identities"
+secret="example/entry"
+(umask 077 &&
+ key=$(age -d "$id") &&
+ printf '%s\n' "$key" | age -p -o "$id.new" &&
+ BPASS_IDENTITY_FILE="$id.new" bpass show "$secret" > /dev/null &&
+ cp -p "$id" "$id.old" &&
+ mv "$id.new" "$id")
 ```
 
-The decrypted key stays in shell memory (`printf` is a shell builtin in POSIX shells) and is never written in clear to disk. Note: `age -p` encrypts with scrypt work factor 18, which `bpass` reads cleanly.
+Notes:
+- Every step is chained with `&&`: if decryption, re-encryption, or verification on a real secret fails, `"$id"` is never replaced.
+- The decrypted key stays in shell memory (`printf` is a builtin in POSIX shells) and is never written in clear to disk.
+- Pressing Enter with an empty passphrase at `age -p` autogenerates a secure passphrase instead of leaving the key unencrypted.
+- `age -p` encrypts with scrypt work factor 18, which `bpass` reads cleanly.
+- Existing copies (including `"$id.old"` and prior offline backups) still open with the old passphrase. Once you confirm everything works, remove `"$id.old"` and refresh all offline backups.
 
 ### Offline backup
 
-Back up either:
-- the 77-character `AGE-SECRET-KEY-PQ-1...` line printed via `age -d ~/.config/gopass/age/identities` on paper/metal offline, or
-- the encrypted `~/.config/gopass/age/identities` file together with its passphrase stored securely offline.
+The passphrase alone is **not** enough to recover your secrets, and the identity file is **not** stored inside the Git repository. Back up the identity file (or raw key) offline:
 
-Losing the identity key or passphrase permanently loses access to all encrypted secrets.
+1. Copy `~/.config/gopass/age/identities` to at least two separate locations off the machine (for example, two offline USB drives or encrypted backups).
+2. Print or write down the 77-character `AGE-SECRET-KEY-PQ-1...` line obtained via `age -d ~/.config/gopass/age/identities` and store it in a physically secure location. Warning: this raw key decrypts every secret **without** a passphrase.
+3. Verify at least one backup copy by decrypting a real secret:
+   ```sh
+   secret="example/entry"
+   BPASS_IDENTITY_FILE=/path/to/backup/identities bpass show "$secret" > /dev/null
+   ```
+
+Notes:
+- You only need to refresh your backups if you rotate the identity key or change its passphrase (not when adding or editing secrets).
+- Prefer an ASCII passphrase: non-ASCII accented characters can be encoded differently (NFC vs NFD) across keyboards or operating systems and cause decryption to fail.
+- Losing both the identity file/key and its passphrase permanently loses access to all encrypted secrets.

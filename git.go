@@ -122,6 +122,74 @@ func gitInProgressOp(storeDir string) string {
 	return ""
 }
 
+func gitAttrText(storeDir, relPath string, repoOnly bool) (string, error) {
+	args := make([]string, 0, 8)
+	if repoOnly {
+		args = append(args, "-c", "core.attributesFile=/dev/null")
+	}
+	args = append(args, "--literal-pathspecs", "check-attr", "-z", "text", "--", relPath)
+	out, stderr, err := gitRun(storeDir, args...)
+	if err != nil {
+		return "", fmt.Errorf("git check-attr failed: %s", firstNonEmpty(strings.TrimSpace(stderr), err.Error()))
+	}
+	parts := strings.Split(out, "\x00")
+	if len(parts) < 3 || parts[1] != "text" {
+		return "", fmt.Errorf("unexpected git check-attr output for %q", relPath)
+	}
+	return parts[2], nil
+}
+
+func checkAgeBinaryAttr(root, relPath string) error {
+	val, err := gitAttrText(root, relPath, false)
+	if err != nil {
+		return err
+	}
+	if val != "unset" {
+		attrFile := filepath.Join(root, ".gitattributes")
+		return fmt.Errorf(
+			"git text conversion is not disabled for .age files (attribute text=%s); this can silently corrupt encrypted secrets under core.autocrlf or text=auto.\nFix: printf '\\n*.age binary\\n' >> %q && bpass git add -- .gitattributes && bpass git add --renormalize . && bpass git commit -m \"Mark .age files as binary\"",
+			val, attrFile,
+		)
+	}
+	return nil
+}
+
+func gitBlobMatchesHEAD(storeDir, relPath string) (bool, error) {
+	diskHash, stderr, err := gitRun(storeDir, "hash-object", "--no-filters", "--", relPath)
+	if err != nil {
+		return false, fmt.Errorf("git hash-object failed: %s", firstNonEmpty(strings.TrimSpace(stderr), err.Error()))
+	}
+	headHash, _, err := gitRun(storeDir, "rev-parse", "--verify", "-q", "HEAD:./"+relPath)
+	if err != nil {
+		return false, nil
+	}
+	disk := strings.TrimSpace(diskHash)
+	return disk != "" && disk == strings.TrimSpace(headHash), nil
+}
+
+func ensureAgeBinaryGitAttributes(storeDir string) error {
+	if val, err := gitAttrText(storeDir, "secret.age", true); err == nil && val == "unset" {
+		return nil
+	}
+	attrPath := filepath.Join(storeDir, ".gitattributes")
+	var existing []byte
+	if data, err := readRegularNoFollow(attrPath, maxCiphertextSize, false); err == nil {
+		existing = data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to read existing .gitattributes: %w", err)
+	}
+	var out bytes.Buffer
+	out.Write(existing)
+	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+		out.WriteByte('\n')
+	}
+	out.WriteString("*.age binary\n")
+	if err := writeFileAtomic(attrPath, out.Bytes(), 0o600); err != nil {
+		return fmt.Errorf("failed to write .gitattributes: %w", err)
+	}
+	return nil
+}
+
 func gitStatusPorcelain(storeDir string, paths ...string) (string, error) {
 	args := []string{"--literal-pathspecs", "status", "--porcelain=v1", "--untracked-files=all"}
 	if len(paths) > 0 {
