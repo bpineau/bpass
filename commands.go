@@ -288,8 +288,8 @@ func (a *app) cmdEdit(args []string) error {
 	if err = checkAgeBinaryAttr(root, relPath); err != nil {
 		return err
 	}
-	if op := gitInProgressOp(root); op != "" {
-		return fmt.Errorf("git %s in progress in store; resolve it before editing", op)
+	if err = checkGitMutationState(root); err != nil {
+		return err
 	}
 
 	ed, err := prepareEditor(a)
@@ -299,6 +299,9 @@ func (a *app) cmdEdit(args []string) error {
 
 	tempBase, ramBacked, err := resolveTempBase(a.getenv)
 	if err != nil {
+		return err
+	}
+	if err = checkTempBaseSafe(tempBase); err != nil {
 		return err
 	}
 
@@ -370,8 +373,8 @@ func (a *app) cmdEdit(args []string) error {
 	}
 
 	termSig, editErr := ed.run(a, tmp.path, sigCh)
-	if editErr != nil && termSig == nil {
-		if crashSig := exitSignal(editErr); crashSig != nil {
+	if editErr != nil {
+		if crashSig := exitSignal(editErr); crashSig != nil && crashSig != syscall.SIGHUP && crashSig != syscall.SIGTERM && crashSig != syscall.SIGQUIT {
 			edited, readErr := readRegularNoFollow(tmp.path, maxSecretSize, false)
 			unchanged := readErr == nil && ((origCT == nil && len(edited) == 0) || (origCT != nil && bytes.Equal(edited, origPT)))
 			clear(edited)
@@ -381,8 +384,10 @@ func (a *app) cmdEdit(args []string) error {
 			}
 			return preserveErr(fmt.Sprintf("editor terminated unexpectedly by signal %v", crashSig), editErr)
 		}
-		a.removeTempOrWarn(tmp)
-		return fmt.Errorf("editor exited with error (%w); edits discarded", editErr)
+		if termSig == nil {
+			a.removeTempOrWarn(tmp)
+			return fmt.Errorf("editor exited with error (%w); edits discarded", editErr)
+		}
 	}
 
 	edited, err := readRegularNoFollow(tmp.path, maxSecretSize, false)
@@ -411,8 +416,8 @@ func (a *app) cmdEdit(args []string) error {
 	if err != nil || !bytes.Equal(curRecData, recData) {
 		return preserveErr("concurrent modification detected", errors.New(".age-recipients changed on disk while editing"))
 	}
-	if op := gitInProgressOp(root); op != "" {
-		return preserveErr("git state changed during edit", fmt.Errorf("git %s in progress in store", op))
+	if err = checkGitMutationState(root); err != nil {
+		return preserveErr("git state changed during edit", err)
 	}
 	if err = checkAgeBinaryAttr(root, relPath); err != nil {
 		return preserveErr("git attributes changed during edit", err)
@@ -492,8 +497,8 @@ func (a *app) cmdRm(args []string) error {
 	if err = checkAgeBinaryAttr(root, relPath); err != nil {
 		return err
 	}
-	if op := gitInProgressOp(root); op != "" {
-		return fmt.Errorf("git %s in progress in store; resolve it before removing", op)
+	if err = checkGitMutationState(root); err != nil {
+		return err
 	}
 
 	if !gitInIndex(root, relPath) {
@@ -567,8 +572,8 @@ func (a *app) cmdMv(args []string) error {
 	if err = checkAgeBinaryAttr(root, newRel); err != nil {
 		return err
 	}
-	if op := gitInProgressOp(root); op != "" {
-		return fmt.Errorf("git %s in progress in store; resolve it before moving", op)
+	if err = checkGitMutationState(root); err != nil {
+		return err
 	}
 
 	if err = checkNoSymlinkFile(oldAbs); err != nil {

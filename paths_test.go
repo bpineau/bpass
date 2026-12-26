@@ -329,3 +329,48 @@ func TestWriteFileAtomicAndPrune(t *testing.T) {
 		t.Fatalf("store root must not be removed: %v", statErr)
 	}
 }
+
+func TestResolveSecretPathCaseCollisionCrossPlatform(t *testing.T) {
+	t.Parallel()
+	store := t.TempDir()
+	if err := os.WriteFile(filepath.Join(store, "email.age"), []byte("ct"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(store, "work"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, "work", "sub.age"), []byte("ct"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leaf and directory case collisions must fail unconditionally on both macOS and Linux.
+	for _, bad := range []string{"EMAIL", "Work/other", "work/SUB"} {
+		if _, _, err := resolveSecretPath(store, bad); err == nil || !strings.Contains(err.Error(), "differs only in case") {
+			t.Fatalf("resolveSecretPath(%q): expected case collision error, got %v", bad, err)
+		}
+	}
+
+	// A directory sharing a secret's base name ("email/" next to "email.age") is allowed.
+	if _, _, err := resolveSecretPath(store, "email/nested"); err != nil {
+		t.Fatalf("email/nested next to email.age should be allowed: %v", err)
+	}
+
+	// On case-sensitive filesystems, pre-existing colliding files must remain readable (no lockout).
+	probe := t.TempDir()
+	if err := os.WriteFile(filepath.Join(probe, "a"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(probe, "A")); os.IsNotExist(statErr) {
+		if err := os.WriteFile(filepath.Join(store, "dup.age"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(store, "DUP.age"), []byte("2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, okName := range []string{"dup", "DUP"} {
+			if _, _, err := resolveSecretPath(store, okName); err != nil {
+				t.Fatalf("pre-existing %q on case-sensitive FS must remain accessible: %v", okName, err)
+			}
+		}
+	}
+}

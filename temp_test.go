@@ -149,3 +149,50 @@ func TestScanLeftoverTempDirs(t *testing.T) {
 		t.Fatalf("must not warn for unrelated dir %q, got %q", otherDir, out)
 	}
 }
+
+func TestTempBaseWorldWritableStickyAndLeftoverScan(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(base, 0o700) })
+
+	// World-writable without sticky bit must be refused for new temp files.
+	if err := checkTempBaseSafe(base); err == nil || !strings.Contains(err.Error(), "world-writable without the sticky bit") {
+		t.Fatalf("checkTempBaseSafe(0777) = %v, want sticky-bit refusal", err)
+	}
+	var stderr bytes.Buffer
+	if _, err := newSecretTemp(base, false, []byte("x"), &stderr); err == nil || !strings.Contains(err.Error(), "world-writable without the sticky bit") {
+		t.Fatalf("newSecretTemp(0777) = %v, want sticky-bit refusal", err)
+	}
+
+	// Leftover scanning must NOT be silenced by a 0777 base directory.
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	deadDir := filepath.Join(base, fmt.Sprintf("bpass-%d-leftover", cmd.Process.Pid))
+	if err := os.Mkdir(deadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	scanLeftoverTempDirs(mapGetenv(map[string]string{"BPASS_TMPDIR": base}), &stderr)
+	if !strings.Contains(stderr.String(), deadDir) {
+		t.Fatalf("scanLeftoverTempDirs must still warn inside 0777 base, got %q", stderr.String())
+	}
+
+	// 1777 (world-writable WITH sticky bit) and 0775 (group-writable, not world-writable) must pass.
+	if err := os.Chmod(base, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkTempBaseSafe(base); err != nil {
+		t.Fatalf("checkTempBaseSafe(1777) failed: %v", err)
+	}
+	if err := os.Chmod(base, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkTempBaseSafe(base); err != nil {
+		t.Fatalf("checkTempBaseSafe(0775) failed: %v", err)
+	}
+}

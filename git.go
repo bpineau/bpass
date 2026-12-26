@@ -52,15 +52,29 @@ func gitEnv() []string {
 	return stripEnv(os.Environ(), strippedGitEnvVars...)
 }
 
-func gitRun(storeDir string, args ...string) (string, string, error) {
+func gitRunEnv(storeDir string, extraEnv []string, args ...string) (string, string, error) {
 	fullArgs := append([]string{"-C", storeDir}, args...)
 	cmd := exec.Command("git", fullArgs...)
-	cmd.Env = append(stripEnv(gitEnv(), "LC_ALL", "LANG", "LANGUAGE"), "LC_ALL=C", "LANGUAGE=C")
+	drop := make([]string, 0, 3+len(extraEnv))
+	drop = append(drop, "LC_ALL", "LANG", "LANGUAGE")
+	for _, kv := range extraEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			drop = append(drop, k)
+		}
+	}
+	env := stripEnv(gitEnv(), drop...)
+	env = append(env, "LC_ALL=C", "LANGUAGE=C")
+	env = append(env, extraEnv...)
+	cmd.Env = env
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	err := cmd.Run()
 	return outBuf.String(), errBuf.String(), err
+}
+
+func gitRun(storeDir string, args ...string) (string, string, error) {
+	return gitRunEnv(storeDir, nil, args...)
 }
 
 func gitInit(storeDir string) error {
@@ -104,15 +118,20 @@ func gitInProgressOp(storeDir string) string {
 			return item.label
 		}
 	}
-	for _, dir := range []string{"rebase-merge", "rebase-apply"} {
-		out, _, err := gitRun(storeDir, "rev-parse", "--git-path", dir)
+	for _, item := range []struct{ path, label string }{
+		{"rebase-merge", "rebase"},
+		{"rebase-apply", "rebase"},
+		{"BISECT_LOG", "bisect"},
+		{"sequencer", "sequencer"},
+	} {
+		out, _, err := gitRun(storeDir, "rev-parse", "--git-path", item.path)
 		if err == nil {
 			p := strings.TrimSpace(out)
 			if !filepath.IsAbs(p) {
 				p = filepath.Join(storeDir, p)
 			}
 			if _, statErr := os.Stat(p); statErr == nil {
-				return "rebase"
+				return item.label
 			}
 		}
 	}
@@ -122,9 +141,23 @@ func gitInProgressOp(storeDir string) string {
 	return ""
 }
 
+func checkGitMutationState(storeDir string) error {
+	if op := gitInProgressOp(storeDir); op != "" {
+		return fmt.Errorf("git %s in progress in store; resolve it before modifying secrets", op)
+	}
+	if _, stderr, err := gitRun(storeDir, "symbolic-ref", "-q", "HEAD"); err != nil {
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 1 {
+			return errors.New("store is on a detached HEAD; create a branch first with 'bpass git switch -c <branch>' to keep any commits made here, or switch to a branch with 'bpass git checkout <branch>'")
+		}
+		return fmt.Errorf("failed to inspect git HEAD: %s", firstNonEmpty(strings.TrimSpace(stderr), err.Error()))
+	}
+	return nil
+}
+
 func gitAttrText(storeDir, relPath string) (string, error) {
-	out, stderr, err := gitRun(
+	out, stderr, err := gitRunEnv(
 		storeDir,
+		[]string{"GIT_ATTR_NOSYSTEM=1"},
 		"-c", "core.attributesFile=/dev/null",
 		"--literal-pathspecs", "check-attr", "-z", "text", "--", relPath,
 	)

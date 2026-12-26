@@ -218,6 +218,9 @@ func resolveSecretPath(storeDir, name string) (string, string, error) {
 		fi, statErr := os.Lstat(cur)
 		if statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
+				if caseErr := checkNoCaseCollision(filepath.Dir(cur), part); caseErr != nil {
+					return "", "", fmt.Errorf("invalid secret name %q: %w", name, caseErr)
+				}
 				break
 			}
 			return "", "", statErr
@@ -245,6 +248,19 @@ func resolveSecretPath(storeDir, name string) (string, string, error) {
 		return "", "", fmt.Errorf("secret path %q resolves outside store root", name)
 	}
 	return target, relPath, nil
+}
+
+func checkNoCaseCollision(parentDir, wantName string) error {
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Name() != wantName && strings.EqualFold(e.Name(), wantName) {
+			return fmt.Errorf("path component %q differs only in case from existing %q", wantName, e.Name())
+		}
+	}
+	return nil
 }
 
 func checkExactCase(parentDir, wantName string, fi os.FileInfo) error {

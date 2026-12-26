@@ -901,6 +901,8 @@ func TestGitInProgressOpsBlockMutations(t *testing.T) {
 		{"REVERT_HEAD", false, "revert"},
 		{"rebase-merge", true, "rebase"},
 		{"rebase-apply", true, "rebase"},
+		{"BISECT_LOG", false, "bisect"},
+		{"sequencer", true, "sequencer"},
 	}
 
 	for _, tc := range cases {
@@ -938,6 +940,50 @@ func TestGitInProgressOpsBlockMutations(t *testing.T) {
 		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "unmerged conflict") {
 			t.Fatalf("%v during unmerged index: expected unmerged conflict refusal, got code=%d stderr=%q", args, code, stderr)
 		}
+	}
+
+	// Reset unmerged index and verify detached HEAD blocks pre-editor edit/rm/mv,
+	// allows bpass git, and detaching mid-edit preserves edited plaintext.
+	if _, _, err = gitRun(te.storeDir, "reset", "--hard", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	origBranchOut, _, err := gitRun(te.storeDir, "symbolic-ref", "--short", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBranch := strings.TrimSpace(origBranchOut)
+	if _, _, err = gitRun(te.storeDir, "checkout", "-q", "--detach", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"edit", "s1"}, {"rm", "s1"}, {"mv", "s1", "s2"}} {
+		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "detached HEAD") || !strings.Contains(stderr, "switch -c") {
+			t.Fatalf("%v on detached HEAD: expected detached HEAD refusal with switch -c hint, got code=%d stderr=%q", args, code, stderr)
+		}
+	}
+	te.mustRun("git", "status")
+	if _, _, err = gitRun(te.storeDir, "checkout", "-q", origBranch); err != nil {
+		t.Fatal(err)
+	}
+
+	te.setEditorScript(fmt.Sprintf("printf 'edited-before-detach\\n' > \"$1\"\ngit -C %q checkout -q --detach HEAD\n", te.storeDir))
+	code, _, stderr := te.run("edit", "s1")
+	if code == 0 || !strings.Contains(stderr, "detached HEAD") || !strings.Contains(stderr, "preserved for recovery at:") {
+		t.Fatalf("expected post-editor detached HEAD refusal with preserved plaintext: code=%d stderr=%q", code, stderr)
+	}
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if _, after, ok := strings.Cut(line, "preserved for recovery at: "); ok {
+			p := strings.TrimSpace(after)
+			if b, readErr := os.ReadFile(p); readErr != nil || string(b) != "edited-before-detach\n" {
+				t.Fatalf("recovery file = (%q, %v)", string(b), readErr)
+			}
+			_ = os.RemoveAll(filepath.Dir(p))
+		}
+	}
+	if _, _, err = gitRun(te.storeDir, "checkout", "-q", origBranch); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := te.mustRun("show", "s1"); got != "v1\n" {
+		t.Fatalf("s1 should remain v1 after post-editor detached HEAD refusal, got %q", got)
 	}
 }
 
@@ -1845,5 +1891,96 @@ func TestReadmePassphraseRecipeKeepsOldIdentityOnFailure(t *testing.T) {
 	}
 	if got, _ := te.mustRun("show", "recipe/entry"); got != "recipe-secret\n" {
 		t.Fatalf("secret no longer decrypts with preserved identity: %q", got)
+	}
+}
+
+func TestGitAttrTextSetsNoSystemEnv(t *testing.T) {
+	binDir := t.TempDir()
+	envOut := filepath.Join(t.TempDir(), "git-env.txt")
+	fakeGit := filepath.Join(binDir, "git")
+	script := fmt.Sprintf("#!/bin/sh\nprintf 'GIT_ATTR_NOSYSTEM=%%s\\n' \"$GIT_ATTR_NOSYSTEM\" > %q\nprintf 's.age\\0text\\0unset\\0'\n", envOut)
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GIT_ATTR_NOSYSTEM", "0")
+
+	val, err := gitAttrText(t.TempDir(), "s.age")
+	if err != nil || val != "unset" {
+		t.Fatalf("gitAttrText = (%q, %v), want (unset, nil)", val, err)
+	}
+	got, err := os.ReadFile(envOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(got)) != "GIT_ATTR_NOSYSTEM=1" {
+		t.Fatalf("gitAttrText env = %q, want GIT_ATTR_NOSYSTEM=1", string(got))
+	}
+}
+
+func TestEditCrashSignalAfterSIGHUPPreservesInsteadOfCommitting(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'good-original-value\n' > "$1"`)
+	te.mustRun("edit", "crash/after-hup")
+
+	secretPath := filepath.Join(te.storeDir, "crash", "after-hup.age")
+	origCT, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBefore, _, err := gitRun(te.storeDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Editor writes partial data, sends SIGHUP to bpass, then dies via SIGKILL.
+	// bpass must treat the SIGKILL crash as an unsafe exit: preserve the partial
+	// temp file for recovery and leave the existing encrypted secret untouched.
+	te.setEditorScript(fmt.Sprintf(`
+trap '' HUP
+printf 'truncated-partial' > "$1"
+kill -HUP %d
+sleep 0.1
+kill -KILL $$
+`, os.Getpid()))
+
+	code, _, stderr := te.run("edit", "crash/after-hup")
+	if code == 0 {
+		t.Fatalf("expected nonzero exit when editor crashes with SIGKILL after SIGHUP; stderr=%q", stderr)
+	}
+	if !strings.Contains(stderr, "terminated unexpectedly by signal") || !strings.Contains(stderr, "preserved for recovery at:") {
+		t.Fatalf("expected crash preservation message, got stderr=%q", stderr)
+	}
+
+	var recoveryPath string
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if _, after, ok := strings.Cut(line, "preserved for recovery at: "); ok {
+			recoveryPath = strings.TrimSpace(after)
+		}
+	}
+	recovered, err := os.ReadFile(recoveryPath)
+	if err != nil || string(recovered) != "truncated-partial" {
+		t.Fatalf("recovered plaintext = (%q, %v), want %q", string(recovered), err, "truncated-partial")
+	}
+	_ = os.RemoveAll(filepath.Dir(recoveryPath))
+
+	afterCT, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterCT, origCT) {
+		t.Fatal("existing secret ciphertext was overwritten after editor SIGKILL following SIGHUP")
+	}
+	headAfter, _, err := gitRun(te.storeDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headAfter != headBefore {
+		t.Fatalf("unexpected commit created after editor crash: before=%s after=%s", strings.TrimSpace(headBefore), strings.TrimSpace(headAfter))
+	}
+	if got, _ := te.mustRun("show", "crash/after-hup"); got != "good-original-value\n" {
+		t.Fatalf("secret value after crash = %q, want %q", got, "good-original-value\n")
 	}
 }

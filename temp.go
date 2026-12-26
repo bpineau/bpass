@@ -40,7 +40,21 @@ func resolveTempBase(getenv func(string) string) (string, bool, error) {
 	return defaultTempBase()
 }
 
+func checkTempBaseSafe(base string) error {
+	fi, err := os.Stat(base)
+	if err != nil || !fi.IsDir() {
+		return fmt.Errorf("temporary directory %s is not an accessible directory", base)
+	}
+	if fi.Mode().Perm()&0o002 != 0 && fi.Mode()&os.ModeSticky == 0 {
+		return fmt.Errorf("temporary directory %s is world-writable without the sticky bit (mode %04o); refusing to store plaintext there", base, fi.Mode().Perm())
+	}
+	return nil
+}
+
 func newSecretTemp(base string, ramBacked bool, initial []byte, stderr io.Writer) (*secretTemp, error) {
+	if err := checkTempBaseSafe(base); err != nil {
+		return nil, err
+	}
 	if !ramBacked {
 		_, _ = fmt.Fprintf(stderr, "bpass: warning: temporary directory %s is not tmpfs; plaintext will be zero-filled before removal\n", base)
 	}
