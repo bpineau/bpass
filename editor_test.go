@@ -22,7 +22,7 @@ func runEditorForTest(a *app, tmpPath string) (os.Signal, error) {
 		return nil, err
 	}
 	sigCh := make(chan os.Signal, 8)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigCh)
 	return ed.run(a, tmpPath, sigCh)
 }

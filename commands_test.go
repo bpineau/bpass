@@ -959,4 +959,54 @@ func TestFriendlyNotFoundErrorsAndGitSIGINT(t *testing.T) {
 	if !strings.Contains(stdout, "git-survived-sigint") {
 		t.Fatalf("bpass git did not wait cleanly through SIGINT: stdout=%q", stdout)
 	}
+
+	// When git itself is killed by SIGINT, bpass git returns 130 (128 + SIGINT), not 255.
+	code, _, _ := te.run("git", "-c", "alias.dieint=!sh -c 'kill -INT $$'", "dieint")
+	if code != 130 {
+		t.Fatalf("bpass git killed by SIGINT returned %d, want 130", code)
+	}
+}
+
+func TestEditHandlesSIGQUIT(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// 1. SIGQUIT after writing to temp file saves cleanly and removes temp dir without crashing.
+	te.setEditorScript(`
+printf 'saved-on-sigquit\n' > "$1"
+kill -QUIT "$PPID"
+exit 1
+`)
+	te.mustRun("edit", "quit/modified")
+	if got, _ := te.mustRun("show", "quit/modified"); got != "saved-on-sigquit\n" {
+		t.Fatalf("show after SIGQUIT = %q, want saved-on-sigquit", got)
+	}
+	if entries, _ := os.ReadDir(te.tmpDir); len(entries) != 0 {
+		t.Fatalf("temp dir leaked after modified SIGQUIT: %v", entries)
+	}
+
+	// 2. Editor itself killed by SIGQUIT (simulating foreground pgrp Ctrl-\ where editor exits first).
+	te.setEditorScript(`
+printf 'saved-on-child-sigquit\n' > "$1"
+kill -QUIT $$
+`)
+	te.mustRun("edit", "quit/child-killed")
+	if got, _ := te.mustRun("show", "quit/child-killed"); got != "saved-on-child-sigquit\n" {
+		t.Fatalf("show after child SIGQUIT = %q, want saved-on-child-sigquit", got)
+	}
+	if entries, _ := os.ReadDir(te.tmpDir); len(entries) != 0 {
+		t.Fatalf("temp dir leaked after child SIGQUIT: %v", entries)
+	}
+
+	// 3. SIGQUIT without modifying temp file removes temp dir cleanly and exits nonzero.
+	te.setEditorScript(`
+kill -QUIT "$PPID"
+exit 1
+`)
+	if code, _, _ := te.run("edit", "quit/unmodified"); code == 0 {
+		t.Fatal("expected nonzero exit on unmodified SIGQUIT")
+	}
+	if entries, _ := os.ReadDir(te.tmpDir); len(entries) != 0 {
+		t.Fatalf("temp dir leaked after unmodified SIGQUIT: %v", entries)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 var strippedGitEnvVars = []string{
@@ -170,6 +171,11 @@ func gitPassthrough(a *app, storeDir string, args []string) int {
 	defer signal.Stop(sigCh)
 
 	if err := cmd.Run(); err != nil {
+		if sig := exitSignal(err); sig != nil {
+			if s, ok := sig.(syscall.Signal); ok {
+				return 128 + int(s)
+			}
+		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			return ee.ExitCode()

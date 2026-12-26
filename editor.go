@@ -21,8 +21,9 @@ const (
 )
 
 var (
-	vimProbeTimeout   = 5 * time.Second
-	editorSignalGrace = 2 * time.Second
+	vimProbeTimeout       = 5 * time.Second
+	editorSignalGrace     = 2 * time.Second
+	editorExitSignalGrace = 250 * time.Millisecond
 )
 
 func resolveEditorString(getenv func(string) string) string {
@@ -268,9 +269,28 @@ func (ed *preparedEditor) run(a *app, tmpPath string, sigCh <-chan os.Signal) (o
 					}
 				default:
 					if termSig == nil {
-						if sig := exitSignal(err); sig == syscall.SIGHUP || sig == syscall.SIGTERM {
+						if sig := exitSignal(err); sig == syscall.SIGHUP || sig == syscall.SIGTERM || sig == syscall.SIGQUIT {
 							termSig = sig
 						}
+					}
+					// If the editor exited non-zero without a signal (e.g. trapped SIGHUP
+					// and exited 1), wait briefly for an in-flight signal to arrive on sigCh
+					// so single-CPU scheduling cannot misclassify a hangup as :cq.
+					if termSig == nil && err != nil && exitSignal(err) == nil && editorExitSignalGrace > 0 {
+						timer := time.NewTimer(editorExitSignalGrace)
+					waitSig:
+						for {
+							select {
+							case sig := <-sigCh:
+								if sig != os.Interrupt {
+									termSig = sig
+									break waitSig
+								}
+							case <-timer.C:
+								break waitSig
+							}
+						}
+						timer.Stop()
 					}
 					return termSig, err
 				}

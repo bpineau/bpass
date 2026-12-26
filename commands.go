@@ -328,7 +328,7 @@ func (a *app) cmdEdit(args []string) error {
 	}
 
 	sigCh := make(chan os.Signal, 8)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigCh)
 
 	tmp, err := newSecretTemp(tempBase, ramBacked, origPT, a.stderr)
