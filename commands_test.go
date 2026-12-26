@@ -1984,3 +1984,341 @@ kill -KILL $$
 		t.Fatalf("secret value after crash = %q, want %q", got, "good-original-value\n")
 	}
 }
+
+func TestPostCommitBlobMismatchDetectedOnEditAndMv(t *testing.T) {
+	t.Run("repo_clean_filter_edit_and_renormalize_repair", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.mustRun("init")
+
+		if _, stderr, err := gitRun(te.storeDir, "config", "--local", "filter.corrupt.clean", "cat >/dev/null && printf 'CORRUPTED-LFS-POINTER\\n'"); err != nil {
+			t.Fatalf("git config filter failed: %v %s", err, stderr)
+		}
+		attrPath := filepath.Join(te.storeDir, ".gitattributes")
+		if err := os.WriteFile(attrPath, []byte("*.age binary\n*.age filter=corrupt\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gitCommitPaths(te.storeDir, "Add clean filter", []string{".gitattributes"}, []string{".gitattributes"}); err != nil {
+			t.Fatal(err)
+		}
+
+		te.setEditorScript(`printf 'secret-under-filter\n' > "$1"`)
+		code, _, stderr := te.run("edit", "sub/filtered")
+		if code == 0 {
+			t.Fatalf("expected nonzero exit when clean filter alters committed blob; stderr=%q", stderr)
+		}
+		if strings.Contains(stderr, "bpass: saved") {
+			t.Fatalf("must not claim saved when committed blob differs: %q", stderr)
+		}
+		for _, want := range []string{"does not match the on-disk file", "do not push", "--renormalize", "Other .age files"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("expected %q in stderr, got: %q", want, stderr)
+			}
+		}
+
+		if got, _ := te.mustRun("show", "sub/filtered"); got != "secret-under-filter\n" {
+			t.Fatalf("on-disk secret should remain intact and decryptable, got %q", got)
+		}
+		matches, err := gitBlobMatchesHEAD(te.storeDir, "sub/filtered.age")
+		if err != nil || matches {
+			t.Fatalf("expected HEAD blob mismatch before repair, got (%v, %v)", matches, err)
+		}
+
+		// Backdate mtime and refresh the index WHILE the filter is still active,
+		// simulating a non-racy commit where .git/index caches the file's stat info
+		// alongside the filtered blob. After removing the filter, plain 'git add'
+		// sees an unchanged stat cache and stages nothing, whereas '--renormalize' repairs HEAD.
+		secretPath := filepath.Join(te.storeDir, "sub", "filtered.age")
+		past := time.Now().Add(-5 * time.Second)
+		if err = os.Chtimes(secretPath, past, past); err != nil {
+			t.Fatal(err)
+		}
+		if _, refErr, err2 := gitRun(te.storeDir, "update-index", "--refresh"); err2 != nil {
+			t.Fatalf("git update-index --refresh failed: %v %s", err2, refErr)
+		}
+
+		if err = os.WriteFile(attrPath, []byte("*.age binary\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, cfgErr, err2 := gitRun(te.storeDir, "config", "--local", "--unset", "filter.corrupt.clean"); err2 != nil {
+			t.Fatalf("git config unset failed: %v %s", err2, cfgErr)
+		}
+		if _, err = gitCommitPaths(te.storeDir, "Remove clean filter", []string{".gitattributes"}, []string{".gitattributes"}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, addErr, err2 := gitRun(te.storeDir, "add", "--", "sub/filtered.age"); err2 != nil {
+			t.Fatalf("plain git add failed: %v %s", err2, addErr)
+		}
+		if st, stErr := gitStatusPorcelain(te.storeDir, "sub/filtered.age"); stErr != nil || st != "" {
+			t.Fatalf("expected plain git add to stage nothing, status=%q err=%v", st, stErr)
+		}
+
+		te.mustRun("git", "add", "--renormalize", "--", "sub/filtered.age")
+		te.mustRun("git", "commit", "-m", "Repair blob")
+		matches, err = gitBlobMatchesHEAD(te.storeDir, "sub/filtered.age")
+		if err != nil || !matches {
+			t.Fatalf("expected HEAD blob to match after --renormalize repair, got (%v, %v)", matches, err)
+		}
+	})
+
+	t.Run("global_attributes_filter_edit_and_mv", func(t *testing.T) {
+		globalAttr := filepath.Join(t.TempDir(), "global.gitattributes")
+		if err := os.WriteFile(globalAttr, []byte("*.age filter=corrupt\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		cfgContent := fmt.Sprintf("[core]\n\tattributesFile = %s\n[filter \"corrupt\"]\n\tclean = cat >/dev/null && printf 'CORRUPTED-GLOBAL-FILTER\\n'\n", globalAttr)
+		if err := os.WriteFile(globalCfg, []byte(cfgContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+		te := newTestEnv(t)
+		te.mustRun("init")
+
+		te.setEditorScript(`printf 'global-secret\n' > "$1"`)
+		code, _, stderr := te.run("edit", "global/item")
+		if code == 0 {
+			t.Fatalf("expected nonzero exit on edit under global clean filter; stderr=%q", stderr)
+		}
+		if strings.Contains(stderr, "bpass: saved") || !strings.Contains(stderr, "does not match the on-disk file") {
+			t.Fatalf("unexpected edit stderr under global filter: %q", stderr)
+		}
+		if got, _ := te.mustRun("show", "global/item"); got != "global-secret\n" {
+			t.Fatalf("on-disk secret after filtered edit = %q", got)
+		}
+
+		code, _, stderr = te.run("mv", "global/item", "global/moved")
+		if code == 0 {
+			t.Fatalf("expected nonzero exit on mv under global clean filter; stderr=%q", stderr)
+		}
+		if strings.Contains(stderr, "bpass: moved") {
+			t.Fatalf("must not claim moved when committed blob differs: %q", stderr)
+		}
+		for _, want := range []string{"does not match the on-disk file", "do not push", "bpass show", "--renormalize"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("expected %q in mv stderr, got: %q", want, stderr)
+			}
+		}
+		if got, _ := te.mustRun("show", "global/moved"); got != "global-secret\n" {
+			t.Fatalf("on-disk secret after filtered mv = %q", got)
+		}
+	})
+}
+
+func TestMvRefusesCorruptedAgeHeader(t *testing.T) {
+	t.Run("autocrlf_true_damaged_working_copy", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.mustRun("init")
+		te.setEditorScript(`printf 'keep-me\n' > "$1"`)
+		te.mustRun("edit", "crlf/secret")
+
+		_ = os.Remove(filepath.Join(te.storeDir, ".git", "info", "attributes"))
+		// Force text conversion explicitly so random NUL/CR bytes in the ciphertext
+		// cannot make Git heuristically treat the file as binary during clone.
+		if err := os.WriteFile(filepath.Join(te.storeDir, ".gitattributes"), []byte("*.age text\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gitCommitPaths(te.storeDir, "Force text conversion", []string{".gitattributes"}, []string{".gitattributes"}); err != nil {
+			t.Fatal(err)
+		}
+
+		cloneDir := filepath.Join(t.TempDir(), "clone")
+		cloneCmd := exec.Command("git", "clone", "--template=", "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=true", te.storeDir, cloneDir)
+		cloneCmd.Env = append(gitEnv(), "GIT_ATTR_NOSYSTEM=1")
+		if out, err := cloneCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git clone failed: %v\n%s", err, string(out))
+		}
+
+		srcPath := filepath.Join(cloneDir, "crlf", "secret.age")
+		raw, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasPrefix(raw, []byte("age-encryption.org/v1\r\n")) {
+			t.Fatalf("expected autocrlf=true checkout to corrupt header with CRLF, got prefix %q", raw[:min(len(raw), 32)])
+		}
+
+		// Restore .gitattributes so checkAgeBinaryAttr passes while working copy stays damaged.
+		if err = os.WriteFile(filepath.Join(cloneDir, ".gitattributes"), []byte("*.age binary\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		te.storeDir = cloneDir
+		te.env["BPASS_STORE_DIR"] = cloneDir
+		headBefore, _, err := gitRun(cloneDir, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		code, _, stderr := te.run("mv", "crlf/secret", "crlf/moved")
+		if code == 0 {
+			t.Fatalf("expected mv to refuse CRLF-damaged working copy; stderr=%q", stderr)
+		}
+		if !strings.Contains(stderr, errInvalidAgeFile.Error()) {
+			t.Fatalf("expected invalid age file error, got stderr=%q", stderr)
+		}
+		if _, statErr := os.Stat(srcPath); statErr != nil {
+			t.Fatalf("source file should remain untouched: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(cloneDir, "crlf", "moved.age")); !os.IsNotExist(statErr) {
+			t.Fatalf("destination should not exist after refused mv, stat err=%v", statErr)
+		}
+		headAfter, _, err := gitRun(cloneDir, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if headAfter != headBefore {
+			t.Fatalf("HEAD changed after refused mv: before=%s after=%s", strings.TrimSpace(headBefore), strings.TrimSpace(headAfter))
+		}
+	})
+
+	t.Run("non_age_file", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.mustRun("init")
+
+		srcPath := filepath.Join(te.storeDir, "garbage.age")
+		if err := os.WriteFile(srcPath, []byte("not an age file\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := te.run("mv", "garbage", "moved")
+		if code == 0 || !strings.Contains(stderr, errInvalidAgeFile.Error()) {
+			t.Fatalf("expected mv to refuse non-age file, got code=%d stderr=%q", code, stderr)
+		}
+		if _, statErr := os.Stat(srcPath); statErr != nil {
+			t.Fatalf("source file should remain untouched: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(te.storeDir, "moved.age")); !os.IsNotExist(statErr) {
+			t.Fatalf("destination should not exist, stat err=%v", statErr)
+		}
+	})
+}
+
+func TestEditEmptyAfterSignalRefusesOverwrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  string
+	}{
+		{"SIGTERM", "TERM"},
+		{"SIGHUP", "HUP"},
+		{"SIGQUIT", "QUIT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := newTestEnv(t)
+			te.mustRun("init")
+			te.setEditorScript(`printf 'do-not-wipe\n' > "$1"`)
+			te.mustRun("edit", "sig/secret")
+
+			secretPath := filepath.Join(te.storeDir, "sig", "secret.age")
+			origCT, err := os.ReadFile(secretPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			headBefore, _, err := gitRun(te.storeDir, "rev-parse", "HEAD")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate an editor interrupted mid-write right after truncating to 0 bytes.
+			te.setEditorScript(fmt.Sprintf(`
+trap '' %s
+: > "$1"
+kill -%s %d
+sleep 0.1
+exit 1
+`, tc.sig, tc.sig, os.Getpid()))
+
+			code, _, stderr := te.run("edit", "sig/secret")
+			if code == 0 {
+				t.Fatalf("expected nonzero exit when temp file is empty after %s; stderr=%q", tc.name, stderr)
+			}
+			if !strings.Contains(stderr, "empty after") || !strings.Contains(stderr, "refusing to overwrite") {
+				t.Fatalf("unexpected stderr for empty temp file after %s: %q", tc.name, stderr)
+			}
+
+			afterCT, err := os.ReadFile(secretPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(afterCT, origCT) {
+				t.Fatalf("existing secret ciphertext was overwritten after %s with empty temp file", tc.name)
+			}
+			headAfter, _, err := gitRun(te.storeDir, "rev-parse", "HEAD")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if headAfter != headBefore {
+				t.Fatalf("unexpected commit created after %s: before=%s after=%s", tc.name, strings.TrimSpace(headBefore), strings.TrimSpace(headAfter))
+			}
+			if got, _ := te.mustRun("show", "sig/secret"); got != "do-not-wipe\n" {
+				t.Fatalf("secret value after %s = %q, want %q", tc.name, got, "do-not-wipe\n")
+			}
+			if entries, _ := os.ReadDir(te.tmpDir); len(entries) != 0 {
+				t.Fatalf("empty temp dir should be cleaned up after %s, found: %v", tc.name, entries)
+			}
+		})
+	}
+
+	t.Run("intentional_normal_empty_still_allowed", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.mustRun("init")
+		te.setEditorScript(`printf 'non-empty\n' > "$1"`)
+		te.mustRun("edit", "sig/empty-ok")
+
+		te.setEditorScript(`: > "$1"`)
+		te.mustRun("edit", "sig/empty-ok")
+		if got, _ := te.mustRun("show", "sig/empty-ok"); got != "" {
+			t.Fatalf("intentional empty edit = %q, want empty string", got)
+		}
+	})
+}
+
+func TestMvDoesNotOverwriteDestinationCreatedDuringGitChecks(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	te.setEditorScript(`printf 'source-val\n' > "$1"`)
+	te.mustRun("edit", "src")
+	te.setEditorScript(`printf 'dest-val\n' > "$1"`)
+	te.mustRun("edit", "tmpl")
+
+	dstPayload := filepath.Join(t.TempDir(), "dst.age")
+	tmplBytes, err := os.ReadFile(filepath.Join(te.storeDir, "tmpl.age"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(dstPayload, tmplBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	te.mustRun("rm", "tmpl")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	dstTarget := filepath.Join(te.storeDir, "dst.age")
+	wrapper := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "ls-tree" ]; then
+    cp %q %q
+    break
+  fi
+done
+exec %q "$@"
+`, dstPayload, dstTarget, realGit)
+	if err = os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	code, _, stderr := te.run("mv", "src", "dst")
+	if code == 0 || !strings.Contains(stderr, "already exists") {
+		t.Fatalf("expected mv to refuse destination created during git checks, got code=%d stderr=%q", code, stderr)
+	}
+	if got, _ := te.mustRun("show", "dst"); got != "dest-val\n" {
+		t.Fatalf("destination secret was overwritten: got %q, want %q", got, "dest-val\n")
+	}
+	if got, _ := te.mustRun("show", "src"); got != "source-val\n" {
+		t.Fatalf("source secret should remain intact: got %q, want %q", got, "source-val\n")
+	}
+}

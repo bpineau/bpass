@@ -405,6 +405,10 @@ func (a *app) cmdEdit(args []string) error {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: %s unchanged\n", name)
 		return nil
 	}
+	if termSig != nil && len(edited) == 0 {
+		a.removeTempOrWarn(tmp)
+		return fmt.Errorf("edited temporary file is empty after %v (possible interrupted write); refusing to overwrite %s", termSig, name)
+	}
 
 	if _, _, err = resolveSecretPath(root, name); err != nil {
 		return preserveErr("secret path changed unsafely during edit", err)
@@ -466,6 +470,17 @@ func (a *app) cmdEdit(args []string) error {
 	if err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: encrypted secret WAS saved on disk (%s), but git commit failed: %v\n", relPath, err)
 		_, _ = fmt.Fprintln(a.stderr, "bpass: ERROR: run 'bpass git status' to inspect and commit manually.")
+		return errSilent
+	}
+	blobMatches, blobErr := gitBlobMatchesHEAD(root, relPath)
+	if blobErr != nil {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: encrypted secret WAS saved on disk (%s) and committed (%s), but verifying the committed git blob failed: %v\n", relPath, sha, blobErr)
+		_, _ = fmt.Fprintln(a.stderr, "bpass: ERROR: do not push until you verify the committed blob in HEAD matches the on-disk file.")
+		return errSilent
+	}
+	if !blobMatches {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: encrypted secret WAS saved on disk (%s), but the committed git blob (%s) does not match the on-disk file\n", relPath, sha)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: do not push; remove any git filter/attribute altering .age files (for example filter=, git-lfs, or core.attributesFile), then run 'bpass git add --renormalize -- %q' and commit. Other .age files committed under the same filter may also be affected.\n", relPath)
 		return errSilent
 	}
 	_, _ = fmt.Fprintf(a.stderr, "bpass: saved %s (%s)\n", name, sha)
@@ -576,16 +591,15 @@ func (a *app) cmdMv(args []string) error {
 		return err
 	}
 
-	if err = checkNoSymlinkFile(oldAbs); err != nil {
+	oldCT, err := readRegularNoFollow(oldAbs, maxCiphertextSize, false)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("secret %q not found", oldName)
 		}
 		return err
 	}
-	if _, statErr := os.Lstat(newAbs); statErr == nil {
-		return fmt.Errorf("destination secret %s already exists", newName)
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
+	if !bytes.HasPrefix(oldCT, []byte(ageHeaderPrefix)) {
+		return errInvalidAgeFile
 	}
 	if st, stErr := gitStatusPorcelain(root); stErr == nil && st != "" {
 		_, _ = fmt.Fprintln(a.stderr, "bpass: warning: store has pending git changes")
@@ -594,6 +608,11 @@ func (a *app) cmdMv(args []string) error {
 	inIndex := gitInIndex(root, oldRel)
 	inHEAD := gitInHEAD(root, oldRel)
 
+	if _, statErr := os.Lstat(newAbs); statErr == nil {
+		return fmt.Errorf("destination secret %s already exists", newName)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
 	if err = os.MkdirAll(filepath.Dir(newAbs), 0o700); err != nil {
 		return err
 	}
@@ -615,6 +634,17 @@ func (a *app) cmdMv(args []string) error {
 	if err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: secret WAS moved on disk (%s -> %s), but git commit failed: %v\n", oldRel, newRel, err)
 		_, _ = fmt.Fprintln(a.stderr, "bpass: ERROR: run 'bpass git status' to inspect and commit manually.")
+		return errSilent
+	}
+	blobMatches, blobErr := gitBlobMatchesHEAD(root, newRel)
+	if blobErr != nil {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: secret WAS moved on disk (%s -> %s) and committed (%s), but verifying the committed git blob failed: %v\n", oldRel, newRel, sha, blobErr)
+		_, _ = fmt.Fprintln(a.stderr, "bpass: ERROR: do not push until you verify the committed blob in HEAD matches the on-disk file.")
+		return errSilent
+	}
+	if !blobMatches {
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: secret WAS moved on disk (%s -> %s), but the committed git blob (%s) does not match the on-disk file\n", oldRel, newRel, sha)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: do not push; if 'bpass show %q' succeeds, remove any git filter/attribute altering .age files (for example filter=, git-lfs, or core.attributesFile), then run 'bpass git add --renormalize -- %q' and commit. Other .age files committed under the same filter may also be affected.\n", newName, newRel)
 		return errSilent
 	}
 	_, _ = fmt.Fprintf(a.stderr, "bpass: moved %s -> %s (%s)\n", oldName, newName, sha)
