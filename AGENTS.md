@@ -71,13 +71,15 @@ Hard constraints:
 ### Standard Verification Gate
 Run `make check` before every commit. It enforces:
 - `make fmt`: `gofmt -l .` must be empty.
-- `make ascii`: plain ASCII punctuation across all repo files (`*.go`, `README.md`, `AGENTS.md`, `LICENSE`, `go.mod`, `Makefile`, `.golangci.yml`, `.gitignore`).
+- `make ascii`: plain ASCII punctuation across all repo files (`*.go`, `README.md`, `AGENTS.md`, `LICENSE`, `go.mod`, `Makefile`, `.golangci.yml`, `.gitignore`, `.github/workflows/ci.yml`).
 - `make mod`: `go mod tidy -diff`.
 - `make vet`: `go vet ./...` across `darwin`, `linux`, `freebsd`, and `openbsd`.
-- `make lint`: `golangci-lint run ./...` (host + `GOOS=linux`, configured via `.golangci.yml` with `govet` `enable-all` including strict `shadow`, `unusedwrite`, `nilness`, plus `modernize`, `staticcheck`, `errorlint`, `gocritic`, `predeclared`, `unparam`, `ineffassign`, etc.), standalone `staticcheck ./...` (host + `GOOS=linux`), and `gopls check -severity=hint *.go` (must produce zero diagnostics).
+- `make lint`: `golangci-lint run ./...` (`darwin` + `linux`, configured via `.golangci.yml` with `govet` `enable-all` including strict `shadow`, `unusedwrite`, `nilness`, plus `modernize`, `staticcheck`, `errorlint`, `gocritic`, `predeclared`, `unparam`, `ineffassign`, etc.), standalone `staticcheck ./...` (`darwin` + `linux`), and `gopls check -severity=hint *.go` (must produce zero diagnostics).
 - `make vuln`: `govulncheck ./...`.
 - `make test`: `go test -race -timeout 5m ./...`.
-- `make build-check`: host build plus `GOOS=linux GOARCH=amd64` cross-build (without leaving build artifacts in the working tree).
+- `make build-check`: `darwin/arm64` and `linux/amd64` cross-builds (without leaving build artifacts in the working tree).
+
+GitHub Actions (`.github/workflows/ci.yml`) runs these same checks on pull requests and pushes to `master`, plus the full `-race` test suite with live `age` v1.4.0 and `gopass` interop, hostile Git config tests, and `-test.cpu 1` signal tests on both `ubuntu-latest` and `macos-latest`.
 
 ### Subtle Testing Traps
 - **Silent interop skips**: `TestInteropAgeV140` and `TestInteropGopass` skip silently when `age` v1.4.x or `gopass` is not in `PATH`. Pass `BPASS_TEST_AGE_BIN` and `BPASS_TEST_GOPASS_BIN` whenever changing crypto, paths, `.age-recipients`, `.gitattributes`, or Git behavior, and explicitly report whether interop tests ran or were skipped.

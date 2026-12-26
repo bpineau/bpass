@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: lint, vet, vuln, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Add GOPATH/bin to PATH
+        run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: latest
+          install-only: true
+
+      - name: Install staticcheck, gopls, govulncheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install golang.org/x/tools/gopls@latest
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run static, lint, vuln, and build checks
+        run: make fmt ascii mod vet lint vuln build-check
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Add GOPATH/bin to PATH
+        run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install interop binaries (age v1.4.0 and gopass v1.18.3)
+        run: |
+          go install filippo.io/age/cmd/age@v1.4.0
+          go install github.com/gopasspw/gopass@v1.18.3
+          ver=$(age --version)
+          printf 'age %s\n' "$ver"
+          case "$ver" in
+            v1.4.*) ;;
+            *) echo "unexpected age version: $ver" >&2; exit 1 ;;
+          esac
+          command -v gopass
+
+      - name: Run test suite with race detector
+        run: make test
+
+      - name: Verify live interop tests ran and passed
+        run: |
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          go test -race -count=1 -timeout 5m -v -run '^TestInterop' ./... | tee "$tmp"
+          grep -q '^--- PASS: TestInteropAgeV140 ' "$tmp"
+          grep -q '^--- PASS: TestInteropGopass ' "$tmp"
+
+      - name: Run hostile Git config and single-CPU signal stress tests
+        run: |
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '*.age binary\n' > "$d/gattr"
+          printf '[core]\n\tattributesFile = %s\n' "$d/gattr" > "$d/gcfg"
+          mkdir -p "$d/tmpl/info"
+          printf '*.age binary\n' > "$d/tmpl/info/attributes"
+          GIT_TEMPLATE_DIR="$d/tmpl" GIT_CONFIG_GLOBAL="$d/gcfg" \
+            go test -race -count=1 -timeout 5m -v -run 'TestGitAttributes|TestInitReuseAndRefuse|TestRmRefusesStaleAlteredBlobUntilRenormalized|TestCheckoutAutocrlfFixPreservesHead' ./...
+          go test -race -test.cpu 1 -count=5 -timeout 5m -run 'TestEditSurvivesSecondSIGHUPDuringSave|TestEditHandlesSIGQUIT|TestRunEditorSignals' ./...
