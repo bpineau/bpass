@@ -28,6 +28,7 @@ var strippedGitEnvVars = []string{
 	"GIT_GLOB_PATHSPECS",
 	"GIT_NOGLOB_PATHSPECS",
 	"GIT_LITERAL_PATHSPECS",
+	"GIT_ATTR_SOURCE",
 }
 
 func stripEnv(env []string, names ...string) []string {
@@ -90,20 +91,20 @@ func checkStoreGitRoot(root string) error {
 	if err != nil {
 		detail := firstNonEmpty(strings.TrimSpace(stderr), err.Error())
 		if strings.Contains(strings.ToLower(detail), "not a git repository") {
-			return fmt.Errorf("store at %s is not a git repository (%s); initialize git with 'git -C %q init'", root, detail, root)
+			return fmt.Errorf("store at %s is not a git repository (%s); initialize git with: git -C %s init", root, detail, shellQuote(root))
 		}
 		return fmt.Errorf("failed to inspect git repository at %s: %s", root, detail)
 	}
 	inWorkTree, prefix, _ := strings.Cut(strings.TrimRight(out, "\r\n"), "\n")
 	if inWorkTree != "true" {
-		return fmt.Errorf("store at %s is not a git work tree; initialize git with 'git -C %q init'", root, root)
+		return fmt.Errorf("store at %s is not a git work tree; initialize git with: git -C %s init", root, shellQuote(root))
 	}
 	if strings.TrimSpace(prefix) != "" {
 		top, _, _ := gitRun(root, "rev-parse", "--show-toplevel")
 		if top = strings.TrimSpace(top); top != "" {
-			return fmt.Errorf("store at %s is not a git repository root (found parent repo at %s); initialize git with 'git -C %q init'", root, top, root)
+			return fmt.Errorf("store at %s is not a git repository root (found parent repo at %s); initialize git with: git -C %s init", root, top, shellQuote(root))
 		}
-		return fmt.Errorf("store at %s is not a git repository root; initialize git with 'git -C %q init'", root, root)
+		return fmt.Errorf("store at %s is not a git repository root; initialize git with: git -C %s init", root, shellQuote(root))
 	}
 	return nil
 }
@@ -179,8 +180,8 @@ func checkAgeBinaryAttr(root, relPath string) error {
 	if val != "unset" {
 		attrFile := filepath.Join(root, ".gitattributes")
 		return fmt.Errorf(
-			"git text conversion is not disabled for .age files (attribute text=%s); this can silently corrupt encrypted secrets under core.autocrlf or text=auto\nFix: printf '\\n*.age binary\\n' >> %q && bpass git add -- .gitattributes && bpass git commit -m \"Mark .age files as binary\"",
-			val, attrFile,
+			"git text conversion is not disabled for .age files (attribute text=%s); this can silently corrupt encrypted secrets under core.autocrlf or text=auto\nFix: printf '\\n*.age binary\\n' >> %s && bpass git add -- .gitattributes && bpass git commit --only -m \"Mark .age files as binary\" -- .gitattributes",
+			val, shellQuote(attrFile),
 		)
 	}
 	return nil
@@ -191,12 +192,24 @@ func gitBlobMatchesHEAD(storeDir, relPath string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("git hash-object failed: %s", firstNonEmpty(strings.TrimSpace(stderr), err.Error()))
 	}
-	headHash, _, err := gitRun(storeDir, "rev-parse", "--verify", "-q", "HEAD:./"+relPath)
-	if err != nil {
+	out, _, err := gitRun(storeDir, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", relPath)
+	if err != nil || !strings.HasSuffix(out, "\x00") {
+		return false, nil
+	}
+	entry := strings.TrimSuffix(out, "\x00")
+	if strings.ContainsRune(entry, '\x00') {
+		return false, nil
+	}
+	meta, _, ok := strings.Cut(entry, "\t")
+	if !ok {
+		return false, nil
+	}
+	fields := strings.Fields(meta)
+	if len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
 		return false, nil
 	}
 	disk := strings.TrimSpace(diskHash)
-	return disk != "" && disk == strings.TrimSpace(headHash), nil
+	return disk != "" && disk == fields[2], nil
 }
 
 func hasPortableAgeAttrRule(data []byte) bool {
@@ -305,6 +318,10 @@ func gitPassthrough(a *app, storeDir string, args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 func firstNonEmpty(values ...string) string {

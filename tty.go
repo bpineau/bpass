@@ -48,7 +48,7 @@ func readPassphraseTTY(prompt string, stderr io.Writer) ([]byte, error) {
 
 	sigCh := make(chan os.Signal, 1)
 	done := make(chan struct{})
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGCONT)
 	go func() {
 		select {
 		case sig := <-sigCh:

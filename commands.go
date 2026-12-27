@@ -138,7 +138,7 @@ func (a *app) cmdInit(args []string) error {
 	if err = gitInit(storeDir); err != nil {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: identity (%s) and store (%s/.age-recipients) WERE created, but git init failed: %v\n", idFile, storeDir, err)
 		backupReminder()
-		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run 'git -C %q init', ensure '*.age binary' is in .gitattributes, configure user.name/user.email, and commit .age-recipients and .gitattributes.\n", storeDir)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: fix git setup, then run: git -C %s init, ensure '*.age binary' is in .gitattributes, configure user.name/user.email, and commit .age-recipients and .gitattributes.\n", shellQuote(storeDir))
 		return errSilent
 	}
 	if err = ensureAgeBinaryGitAttributes(storeDir); err != nil {
@@ -420,6 +420,9 @@ func (a *app) cmdEdit(args []string) error {
 	if err != nil || !bytes.Equal(curRecData, recData) {
 		return preserveErr("concurrent modification detected", errors.New(".age-recipients changed on disk while editing"))
 	}
+	if err = checkStoreGitRoot(root); err != nil {
+		return preserveErr("git repository state changed during edit", err)
+	}
 	if err = checkGitMutationState(root); err != nil {
 		return preserveErr("git state changed during edit", err)
 	}
@@ -480,7 +483,7 @@ func (a *app) cmdEdit(args []string) error {
 	}
 	if !blobMatches {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: encrypted secret WAS saved on disk (%s), but the committed git blob (%s) does not match the on-disk file\n", relPath, sha)
-		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: do not push; remove any git filter/attribute altering .age files (for example filter=, git-lfs, or core.attributesFile), then run 'bpass git add --renormalize -- %q' and commit. Other .age files committed under the same filter may also be affected.\n", relPath)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: do not push; remove any git filter/attribute altering .age files (for example filter=, git-lfs, or core.attributesFile), then run:\n  bpass git add --renormalize -- %s && bpass git commit --only -m \"Repair blob\" -- %s\nOther .age files committed under the same filter may also be affected.\n", shellQuote(relPath), shellQuote(relPath))
 		return errSilent
 	}
 	_, _ = fmt.Fprintf(a.stderr, "bpass: saved %s (%s)\n", name, sha)
@@ -531,7 +534,7 @@ func (a *app) cmdRm(args []string) error {
 		return err
 	}
 	if !blobMatches {
-		return fmt.Errorf("refusing to remove %s: committed git blob does not match on-disk file (possible EOL conversion; if bpass show %q succeeds, run bpass git add --renormalize -- %q and commit before removing)", name, name, relPath)
+		return fmt.Errorf("refusing to remove %s: committed git blob does not match on-disk file (possible EOL conversion; if bpass show %s succeeds, run bpass git add --renormalize -- %s and commit before removing)", name, shellQuote(name), shellQuote(relPath))
 	}
 	if st, stErr := gitStatusPorcelain(root); stErr == nil && st != "" {
 		_, _ = fmt.Fprintln(a.stderr, "bpass: warning: store has unrelated pending git changes")
@@ -644,7 +647,7 @@ func (a *app) cmdMv(args []string) error {
 	}
 	if !blobMatches {
 		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: secret WAS moved on disk (%s -> %s), but the committed git blob (%s) does not match the on-disk file\n", oldRel, newRel, sha)
-		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: do not push; if 'bpass show %q' succeeds, remove any git filter/attribute altering .age files (for example filter=, git-lfs, or core.attributesFile), then run 'bpass git add --renormalize -- %q' and commit. Other .age files committed under the same filter may also be affected.\n", newName, newRel)
+		_, _ = fmt.Fprintf(a.stderr, "bpass: ERROR: do not push; if bpass show %s succeeds, remove any git filter/attribute altering .age files (for example filter=, git-lfs, or core.attributesFile), then run:\n  bpass git add --renormalize -- %s && bpass git commit --only -m \"Repair blob\" -- %s\nOther .age files committed under the same filter may also be affected.\n", shellQuote(newName), shellQuote(newRel), shellQuote(newRel))
 		return errSilent
 	}
 	_, _ = fmt.Fprintf(a.stderr, "bpass: moved %s -> %s (%s)\n", oldName, newName, sha)

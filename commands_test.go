@@ -2322,3 +2322,217 @@ exec %q "$@"
 		t.Fatalf("source secret should remain intact: got %q, want %q", got, "source-val\n")
 	}
 }
+
+func TestNFDUnicodeSecretsPrecomposeAndSymlinkBlobCheck(t *testing.T) {
+	t.Run("nfd_edit_mv_rm_with_precomposeunicode", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.mustRun("init")
+
+		nfdLeaf := "cafe\u0301"
+		nfdNested := "sub/cafe\u0301"
+		nfdBoth := "dir_cafe\u0301/leaf_cafe\u0301"
+		nfdMoved := "moved_cafe\u0301"
+
+		te.setEditorScript(`printf 'v1\n' > "$1"`)
+		te.mustRun("edit", nfdLeaf)
+		te.mustRun("edit", nfdNested)
+		te.mustRun("edit", nfdBoth)
+
+		// Second edit on an existing NFD secret must also pass post-commit gitBlobMatchesHEAD.
+		te.setEditorScript(`printf 'v2\n' > "$1"`)
+		te.mustRun("edit", nfdLeaf)
+		if got, _ := te.mustRun("show", nfdLeaf); got != "v2\n" {
+			t.Fatalf("show NFD leaf = %q, want %q", got, "v2\n")
+		}
+
+		te.mustRun("mv", nfdNested, nfdMoved)
+		if got, _ := te.mustRun("show", nfdMoved); got != "v1\n" {
+			t.Fatalf("show moved NFD = %q, want %q", got, "v1\n")
+		}
+
+		te.mustRun("rm", nfdLeaf)
+		te.mustRun("rm", nfdMoved)
+		te.mustRun("rm", nfdBoth)
+	})
+
+	t.Run("symlink_blob_in_head_rejected", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.mustRun("init")
+
+		target := filepath.Join(te.storeDir, "link.age")
+		if err := os.Symlink("other.age", target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gitCommitPaths(te.storeDir, "Commit symlink", []string{"link.age"}, []string{"link.age"}); err != nil {
+			t.Fatal(err)
+		}
+		// Replace symlink on disk with a regular file whose content matches the symlink target string
+		// ("other.age") so hash-object matches the 120000 symlink blob's SHA, proving mode check catches it.
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("other.age"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		matches, err := gitBlobMatchesHEAD(te.storeDir, "link.age")
+		if err != nil {
+			t.Fatalf("gitBlobMatchesHEAD returned unexpected error: %v", err)
+		}
+		if matches {
+			t.Fatal("gitBlobMatchesHEAD must reject 120000 symlink entries in HEAD")
+		}
+	})
+}
+
+func TestGitAttrSourceEnvStripped(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'secret\n' > "$1"`)
+	te.mustRun("edit", "item")
+
+	_ = os.Remove(filepath.Join(te.storeDir, ".git", "info", "attributes"))
+	if _, stderr, err := gitRun(te.storeDir, "rm", "-f", "--", ".gitattributes"); err != nil {
+		t.Fatalf("git rm .gitattributes failed: %v %s", err, stderr)
+	}
+	if _, stderr, err := gitRun(te.storeDir, "commit", "-m", "Remove .gitattributes"); err != nil {
+		t.Fatalf("git commit failed: %v %s", err, stderr)
+	}
+
+	// HEAD~1 still has .gitattributes; GIT_ATTR_SOURCE must be stripped so it cannot bypass the guard.
+	t.Setenv("GIT_ATTR_SOURCE", "HEAD~1")
+	for _, args := range [][]string{{"edit", "item"}, {"rm", "item"}, {"mv", "item", "moved"}} {
+		if code, _, stderr := te.run(args...); code == 0 || !strings.Contains(stderr, "git text conversion is not disabled") {
+			t.Fatalf("%v should refuse despite GIT_ATTR_SOURCE=HEAD~1, got code=%d stderr=%q", args, code, stderr)
+		}
+	}
+}
+
+func TestEditRefusesIfStoreGitRemovedDuringEdit(t *testing.T) {
+	parentRepo := t.TempDir()
+	if err := gitInit(parentRepo); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_AUTHOR_NAME", "Test User")
+	t.Setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Test User")
+	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+	if err := os.WriteFile(filepath.Join(parentRepo, "README.txt"), []byte("parent\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gitCommitPaths(parentRepo, "Parent init", []string{"README.txt"}, []string{"README.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	parentHeadBefore, _, err := gitRun(parentRepo, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	te := newTestEnv(t)
+	nestedStore := filepath.Join(parentRepo, "nested-store")
+	te.storeDir = nestedStore
+	te.env["BPASS_STORE_DIR"] = nestedStore
+	te.mustRun("init")
+
+	te.setEditorScript(`printf 'v1\n' > "$1"`)
+	te.mustRun("edit", "entry")
+
+	// During the edit session, remove nested-store/.git so Git falls back to parentRepo.
+	te.setEditorScript(fmt.Sprintf(`
+printf 'updated-after-git-removed\n' > "$1"
+rm -rf %s
+`, shellQuote(filepath.Join(nestedStore, ".git"))))
+
+	code, _, stderr := te.run("edit", "entry")
+	if code == 0 {
+		t.Fatalf("expected edit to refuse after store .git was removed; stderr=%q", stderr)
+	}
+	if !strings.Contains(stderr, "not a git repository root") || !strings.Contains(stderr, "preserved for recovery at:") {
+		t.Fatalf("expected git root failure and recovery path, got stderr=%q", stderr)
+	}
+
+	var recoveryPath string
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if _, after, ok := strings.Cut(line, "preserved for recovery at: "); ok {
+			recoveryPath = strings.TrimSpace(after)
+		}
+	}
+	recovered, err := os.ReadFile(recoveryPath)
+	if err != nil || string(recovered) != "updated-after-git-removed\n" {
+		t.Fatalf("recovered plaintext = (%q, %v), want %q", string(recovered), err, "updated-after-git-removed\n")
+	}
+	_ = os.RemoveAll(filepath.Dir(recoveryPath))
+
+	parentHeadAfter, _, err := gitRun(parentRepo, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parentHeadAfter != parentHeadBefore {
+		t.Fatalf("parent repo HEAD changed! before=%s after=%s", strings.TrimSpace(parentHeadBefore), strings.TrimSpace(parentHeadAfter))
+	}
+}
+
+func TestShellQuoteAndScopedAttrFixHint(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"plain/secret.age", "'plain/secret.age'"},
+		{"with spaces/a b.age", "'with spaces/a b.age'"},
+		{"$(id)/`whoami`/$HOME.age", "'$(id)/`whoami`/$HOME.age'"},
+		{"it's/a'b.age", "'it'\\''s/a'\\''b.age'"},
+	} {
+		if got := shellQuote(tc.in); got != tc.want {
+			t.Fatalf("shellQuote(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	te := newTestEnv(t)
+	te.mustRun("init")
+	te.setEditorScript(`printf 'val\n' > "$1"`)
+	te.mustRun("edit", "sub/$(id)")
+
+	_ = os.Remove(filepath.Join(te.storeDir, ".git", "info", "attributes"))
+	if _, stderr, err := gitRun(te.storeDir, "rm", "-f", "--", ".gitattributes"); err != nil {
+		t.Fatalf("git rm .gitattributes failed: %v %s", err, stderr)
+	}
+	if _, stderr, err := gitRun(te.storeDir, "commit", "-m", "Drop .gitattributes"); err != nil {
+		t.Fatalf("git commit failed: %v %s", err, stderr)
+	}
+
+	code, _, stderr := te.run("edit", "sub/$(id)")
+	if code == 0 {
+		t.Fatalf("expected missing .gitattributes refusal; stderr=%q", stderr)
+	}
+	wantCommitHint := `bpass git commit --only -m "Mark .age files as binary" -- .gitattributes`
+	if !strings.Contains(stderr, wantCommitHint) {
+		t.Fatalf("expected scoped commit hint %q in stderr, got: %q", wantCommitHint, stderr)
+	}
+	realStore, err := canonicalRoot(te.storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantQuotedAttr := shellQuote(filepath.Join(realStore, ".gitattributes"))
+	if !strings.Contains(stderr, wantQuotedAttr) {
+		t.Fatalf("expected single-quoted attr path %s in stderr, got: %q", wantQuotedAttr, stderr)
+	}
+
+	// Verify a clean-filter mismatch on a secret with $(id) prints a single-quoted path (no double-quote expansion).
+	if err = os.WriteFile(filepath.Join(te.storeDir, ".gitattributes"), []byte("*.age binary\n*.age filter=corrupt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, cfgErr, cfgRunErr := gitRun(te.storeDir, "config", "--local", "filter.corrupt.clean", "cat >/dev/null && printf 'BAD\\n'"); cfgRunErr != nil {
+		t.Fatalf("git config filter failed: %v %s", cfgRunErr, cfgErr)
+	}
+	te.setEditorScript(`printf 'val2\n' > "$1"`)
+	code, _, stderr = te.run("edit", "sub/$(id)")
+	if code == 0 {
+		t.Fatalf("expected blob mismatch error; stderr=%q", stderr)
+	}
+	wantQuotedSecret := "'sub/$(id).age'"
+	if !strings.Contains(stderr, wantQuotedSecret) {
+		t.Fatalf("expected POSIX single-quoted secret %s in stderr, got: %q", wantQuotedSecret, stderr)
+	}
+	if strings.Contains(stderr, `"sub/$(id).age"`) {
+		t.Fatalf("must not double-quote secret path with shell expansion risk: %q", stderr)
+	}
+}
