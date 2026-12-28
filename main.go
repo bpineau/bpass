@@ -80,6 +80,8 @@ func (a *app) run(args []string) int {
 		err = a.cmdMv(args[1:])
 	case "git":
 		return a.cmdGit(args[1:])
+	case "touchid":
+		err = a.cmdTouchID(args[1:])
 	default:
 		_, _ = fmt.Fprintf(a.stderr, "bpass: unknown command %q\n", args[0])
 		a.printUsage(a.stderr)
@@ -106,6 +108,7 @@ commands:
   rm <name>         remove a committed secret and commit the deletion
   mv <old> <new>    move/rename a secret and commit the change
   git <args...>     run git in the secret store directory
+  touchid <action>  enable or disable macOS Touch ID unlock (enable|disable)
   completion bash   print bash completion script to stdout
 `)
 }

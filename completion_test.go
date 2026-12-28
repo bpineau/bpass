@@ -130,6 +130,9 @@ func TestBashCompletionScript(t *testing.T) {
 	}{
 		{name: "subcommand edit", line: "bpass ed", want: []string{"edit"}},
 		{name: "subcommand l unambiguous ls", line: "bpass l", want: []string{"ls"}},
+		{name: "subcommand touchid", line: "bpass tou", want: []string{"touchid"}},
+		{name: "touchid enable", line: "bpass touchid e", want: []string{"enable"}},
+		{name: "touchid disable", line: "bpass touchid d", want: []string{"disable"}},
 		{name: "completion shell", line: "bpass completion b", want: []string{"bash"}},
 		{name: "init has no completions", line: "bpass init ", want: nil},
 		{name: "help has no completions", line: "bpass help ", want: nil},

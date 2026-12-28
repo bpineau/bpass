@@ -38,6 +38,7 @@ bpass completion bash > ~/.local/share/bash-completion/completions/bpass
 | `bpass rm <name>` | Remove a clean, tracked secret, prune empty parent directories, and commit only that removal. |
 | `bpass mv <old> <new>` | Move/rename a secret, prune empty parent directories, and commit only the move. |
 | `bpass git <args...>` | Run `git` in the store directory with `AGEDEBUG` and repo-targeting/pathspec `GIT_*` variables stripped. |
+| `bpass touchid enable\|disable` | macOS only: enable or disable Touch ID unlock (wraps only the passphrase in the Secure Enclave via `age-plugin-se` v0.3.0+). |
 | `bpass completion bash` | Print a self-contained Bash completion script for subcommands and secret names to `stdout`. |
 
 Secret names omit `.age`, though a trailing `.age` filename suffix is accepted when unambiguous (if both `<name>.age` and `<name>.age.age` exist, `bpass` fails closed and asks you to disambiguate). New secrets whose canonical name ends in `.age` (case-insensitive) are refused.
@@ -50,6 +51,7 @@ Secret names omit `.age`, though a trailing `.age` filename suffix is accepted w
   `BPASS_IDENTITY_FILE` -> `$XDG_CONFIG_HOME/gopass/age/identities` (default `~/.config/gopass/age/identities`).
 - **Editor**: `BPASS_EDITOR` -> `VISUAL` -> `EDITOR` -> `vi` (POSIX shell-word quoting, no `/bin/sh -c`; expand `$HOME` in your shell rather than embedding literal `~`).
 - **Temp directory**: Linux requires `/dev/shm` (`tmpfs`); other OSes require `BPASS_TMPDIR` (fail closed otherwise; on macOS with FileVault, add `export BPASS_TMPDIR="$TMPDIR"` to your shell profile so leftover recovery warnings also work). Non-`tmpfs` `BPASS_TMPDIR` warns on `stderr` and best-effort zero-fills temp files before removal.
+- **macOS Touch ID**: optional local passphrase wrapper stored in `$XDG_CONFIG_HOME/bpass/` (default `~/.config/bpass/`, mode `0700`/`0600`). Requires `age-plugin-se` v0.3.0+ (`brew install age-plugin-se`). Automatically skipped over SSH (`SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY`), when `BPASS_IDENTITY_FILE` is set (so backup and rotation checks always exercise your typed passphrase), or when `BPASS_NO_TOUCHID=1` (use this if you attach a local `tmux` session over SSH). Your store and `~/.config/gopass/age/identities` remain untouched and post-quantum; exclude `~/.config/bpass/` from backups and keep your printed `AGE-SECRET-KEY-PQ-1...` offline backup.
 
 ## Editor and Signals
 
@@ -102,6 +104,7 @@ secret="example/entry"
 - Every step is chained with `&&`: if anything fails, `"$id"` is untouched. The decrypted key stays in shell memory (`printf` is a POSIX builtin) and never hits disk in clear.
 - Pressing Enter at `age -p` autogenerates a passphrase rather than leaving the key unencrypted.
 - Existing copies (including `"$id.old"` and old backups) still open with the old passphrase; delete `"$id.old"` and refresh offline backups after verifying.
+- If macOS Touch ID unlock is enabled, re-wrap the new passphrase with `bpass touchid disable && bpass touchid enable`.
 
 ### Offline backup
 

@@ -42,7 +42,7 @@ _bpass_completions() {
   done
 
   if ((n == 1)); then
-    for s in init ls show edit rm mv git completion help; do
+    for s in init ls show edit rm mv git touchid completion help; do
       [[ $s == "$val"* ]] && COMPREPLY+=("${s:vb}")
     done
     return 0
@@ -51,6 +51,13 @@ _bpass_completions() {
   if ((n == 2)) && [[ $cmd == completion ]]; then
     s=bash
     [[ $s == "$val"* ]] && COMPREPLY+=("${s:vb}")
+    return 0
+  fi
+
+  if ((n == 2)) && [[ $cmd == touchid ]]; then
+    for s in enable disable; do
+      [[ $s == "$val"* ]] && COMPREPLY+=("${s:vb}")
+    done
     return 0
   fi
 

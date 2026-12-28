@@ -17,32 +17,32 @@ import (
 
 const maxPassphraseAttempts = 3
 
-func readPassphraseTTY(prompt string, stderr io.Writer) ([]byte, error) {
-	var tty *os.File
-	var fd int
+func openTTY() (int, func(), error) {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
-		fd = int(os.Stdin.Fd())
-	} else {
-		f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-		if err != nil || !term.IsTerminal(int(f.Fd())) {
-			if f != nil {
-				_ = f.Close()
-			}
-			return nil, errors.New("passphrase prompt requires a terminal")
-		}
-		tty = f
-		fd = int(f.Fd())
-		defer func() { _ = tty.Close() }()
+		return int(os.Stdin.Fd()), func() {}, nil
 	}
+	f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil || !term.IsTerminal(int(f.Fd())) {
+		if f != nil {
+			_ = f.Close()
+		}
+		return -1, nil, errors.New("passphrase prompt requires a terminal")
+	}
+	return int(f.Fd()), func() { _ = f.Close() }, nil
+}
 
+func withTTYSignalGuard(fd int, stderr io.Writer, onRestore func(int), fn func(int) error) error {
 	oldState, err := term.GetState(fd)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read terminal state: %w", err)
+		return fmt.Errorf("failed to read terminal state: %w", err)
 	}
 
 	var mu sync.Mutex
 	finished := false
 	restore := func() {
+		if onRestore != nil {
+			onRestore(fd)
+		}
 		_ = term.Restore(fd, oldState)
 	}
 
@@ -76,14 +76,29 @@ func readPassphraseTTY(prompt string, stderr io.Writer) ([]byte, error) {
 		close(done)
 	}()
 
-	_, _ = fmt.Fprint(stderr, prompt)
-	pw, err := term.ReadPassword(fd)
-	_, _ = fmt.Fprintln(stderr)
+	return fn(fd)
+}
+
+func readPassphraseTTY(prompt string, stderr io.Writer) ([]byte, error) {
+	fd, closeTTY, err := openTTY()
 	if err != nil {
-		clear(pw)
-		return nil, fmt.Errorf("failed to read passphrase: %w", err)
+		return nil, err
 	}
-	return pw, nil
+	defer closeTTY()
+
+	var pw []byte
+	err = withTTYSignalGuard(fd, stderr, nil, func(ttyFD int) error {
+		_, _ = fmt.Fprint(stderr, prompt)
+		readPW, readErr := term.ReadPassword(ttyFD)
+		_, _ = fmt.Fprintln(stderr)
+		if readErr != nil {
+			clear(readPW)
+			return fmt.Errorf("failed to read passphrase: %w", readErr)
+		}
+		pw = readPW
+		return nil
+	})
+	return pw, err
 }
 
 func (a *app) promptNewPassphrase() ([]byte, error) {
@@ -119,6 +134,24 @@ func (a *app) unlockIdentities(identityPath string) ([]*age.HybridIdentity, erro
 	}
 	if !slices.Equal(stanzas, []string{"scrypt"}) {
 		return nil, fmt.Errorf("identity file %s is not passphrase-encrypted (scrypt)", identityPath)
+	}
+
+	if pw, tried, tidErr := a.tryTouchIDPassphrase(); tried {
+		if tidErr != nil {
+			_, _ = fmt.Fprintf(a.stderr, "bpass: %v; falling back to passphrase prompt\n", tidErr)
+		} else {
+			pt, decErr := decryptIdentityBytes(ct, pw)
+			clear(pw)
+			if decErr == nil {
+				defer clear(pt)
+				return parsePQIdentities(pt)
+			}
+			if noMatch, ok := errors.AsType[*age.NoIdentityMatchError](decErr); ok && slices.Equal(noMatch.StanzaTypes, []string{"scrypt"}) {
+				_, _ = fmt.Fprintln(a.stderr, "bpass: Touch ID passphrase did not unlock identity (passphrase changed? run 'bpass touchid disable' then 'bpass touchid enable'); falling back to passphrase prompt")
+			} else {
+				return nil, decErr
+			}
+		}
 	}
 
 	for attempt := 1; attempt <= maxPassphraseAttempts; attempt++ {

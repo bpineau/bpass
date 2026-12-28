@@ -14,7 +14,7 @@ Hard constraints:
 - **Pure Go, minimal dependencies**: do not add dependencies beyond `filippo.io/age` v1.4.0 and its transitives (`filippo.io/hpke`, `golang.org/x/{crypto,sys,term}`).
 - **Public repository**: never commit personal hostnames, domains, IPs, private local paths, or infrastructure details anywhere in code, tests, docs, or commit messages.
 - **Plain ASCII punctuation**: use `-`, `'`, `"` in all repository files (no em-dashes, en-dashes, or curly quotes).
-- **Stable CLI and format**: preserve the CLI surface (`init`, `ls`/`list`, `show`, `edit`, `rm`, `mv`, `git`, `completion bash`) and raw-byte binary `.age` files unless explicitly asked to change them.
+- **Stable CLI and format**: preserve the CLI surface (`init`, `ls`/`list`, `show`, `edit`, `rm`, `mv`, `git`, `touchid`, `completion bash`) and raw-byte binary `.age` files unless explicitly asked to change them.
 
 ## Codebase Map
 
@@ -26,12 +26,14 @@ Hard constraints:
 - `git.go`: `gitRun` (isolated env + `LC_ALL=C`), store-root check, in-progress/unmerged op check, `.gitattributes` guards, scoped `--literal-pathspecs` + `--only` commits, `gitPassthrough`.
 - `editor.go`: POSIX shell-word parsing, Vim/Neovim detection and hardening flags, signal/exit handling (`editorExitSignalGrace`).
 - `temp.go`, `temp_linux.go`, `temp_other.go`: fail-closed RAM temp dir (`/dev/shm` `tmpfs` on Linux; explicit `BPASS_TMPDIR` elsewhere), recursive zero-fill, leftover PID scanning, `hardenProcess()`.
-- `tty.go`: `/dev/tty` passphrase prompt with termios echo restoration on signals.
+- `touchid_darwin.go`, `touchid_other.go`: optional macOS Touch ID passphrase wrapper via `filippo.io/age/plugin` (`age-plugin-se` v0.3.0+ `mlkem768p256tagv2` only); `!darwin` stub.
+- `tty.go`: `/dev/tty` passphrase prompt with termios echo restoration on signals and optional macOS Touch ID unlock hook.
 
 ## Subtle Pitfalls and Non-Negotiable Invariants
 
 ### Cryptography and Identity Safety
-- **PQ hybrid only**: only accept `age.HybridIdentity` (`AGE-SECRET-KEY-PQ-1...`) and `age.HybridRecipient` (`age1pq1...`). Never silently accept classic X25519, SSH keys, or plugins.
+- **PQ hybrid only**: only accept `age.HybridIdentity` (`AGE-SECRET-KEY-PQ-1...`) and `age.HybridRecipient` (`age1pq1...`). Never silently accept classic X25519, SSH keys, or plugins for secrets or `.age-recipients`.
+- **macOS Touch ID passphrase wrapper (`touchid_darwin.go`)**: uses only `filippo.io/age/plugin` (never `filippo.io/age/tag`, which would pull `filippo.io/nistec` into `go.mod`). Must restrict plugin name to `se`, require stanza `["mlkem768p256tagv2"]` (refusing non-PQ `p256tagv2`), call `os.Unsetenv("AGEDEBUG")` before any plugin call (`AGEDEBUG=plugin` leaks the file key to stderr), pass a non-nil `ClientUI` with `RequestValue: nil` and `Confirm: nil` plus sanitized `DisplayMessage`, use `a.getenv` everywhere (never `os.Getenv`), skip Touch ID when `BPASS_IDENTITY_FILE`, `BPASS_NO_TOUCHID`, or `SSH_*` is set, and fall back cleanly to `/dev/tty` on failure/cancel/stale passphrase.
 - **`.age-recipients` syntax**: root `.age-recipients` must contain bare `age1pq1...` lines (no inline `#` comments; `gopass` and `age -R` diverge on comments) and must match the exact set of local identity public keys. Refuse subdirectory `.age-recipients`.
 - **Error scrubbing and memory hygiene**: never include decrypted plaintext, passphrases, or raw identity/key bytes in error messages or logs; `clear(...)` sensitive byte slices after use. Keep `scryptWorkFactor = 19` for `init` and `scryptMaxWorkFactor = 20` on decrypt (so scrypt-18 identities from `gopass`/`age -p` work while DoS work factors are rejected).
 - **Round-trip decrypt check on `edit`**: in `cmdEdit`, after encrypting `newCT`, decrypt `newCT` with **each** local identity individually and verify `bytes.Equal(verified, edited)` BEFORE calling `writeFileAtomic`. Only `clear(ids)` after this check succeeds; on any failure, route through `preserveErr` without touching the existing `.age` file.
@@ -63,7 +65,7 @@ Hard constraints:
 ### Temp Files, Editors, and POSIX Signals
 - **Prepare editor before temp files**: call `prepareEditor` (including `vim --version` probing) BEFORE prompting for the passphrase or creating the temp file, so `Ctrl-C` before the editor opens never leaves plaintext behind.
 - **Full-lifetime signal handling in `cmdEdit`**: catch `SIGINT`, `SIGHUP`, `SIGTERM`, and `SIGQUIT` across the **entire** temp-file lifetime, including saving and committing after the editor exits (a second `SIGHUP` on terminal drop otherwise kills `bpass` mid-save).
-- **Single-CPU signal race**: under `GOMAXPROCS=1`, the editor can exit non-zero before Go delivers `SIGHUP`/`SIGTERM`/`SIGQUIT` to `bpass`. Keep the `editorExitSignalGrace` (250ms) wait in `preparedEditor.run`.
+- **Single-CPU signal race**: under `GOMAXPROCS=1`, a child process can exit non-zero before Go delivers `SIGINT`/`SIGHUP`/`SIGTERM`/`SIGQUIT` to `bpass`. Keep the `editorExitSignalGrace` (250ms) wait in `preparedEditor.run` and on plugin errors inside `decryptTouchIDPassphraseWithTTY` (so `Ctrl-C` during a Touch ID wait cancels instead of falling through to the passphrase prompt).
 - **Crash vs deliberate abort**: discard edits on normal non-zero exit (such as `:cq`), but preserve modified plaintext on crash signals (`SIGKILL`/`SIGSEGV`, even if `bpass` already received `SIGHUP`/`SIGTERM`/`SIGQUIT`) or save failures. Before claiming a file is preserved, verify with `os.Lstat` that the editor did not delete it; if deleted, clean up the empty temp dir. If `SIGHUP`/`SIGTERM`/`SIGQUIT` leaves an empty 0-byte temp file when editing an existing non-empty secret (`termSig != nil && len(edited) == 0` after the unchanged check), clean up the empty temp dir and refuse to overwrite (intentional non-signal emptying with `termSig == nil` stays allowed).
 - **Post-editor re-verification**: an edit session can stay open for hours. After the editor exits, re-verify `resolveSecretPath`, `checkNoSubdirRecipients`, `.age-recipients` byte equality, `checkStoreGitRoot`, `checkGitMutationState`, `checkAgeBinaryAttr`, and optimistic-concurrency ciphertext bytes.
 - **Passphrase TTY hygiene**: `readPassphraseTTY` must catch `SIGINT`, `SIGHUP`, `SIGTERM`, `SIGQUIT`, and `SIGCONT` (never `signal.Ignore(SIGTSTP)` + `signal.Reset`, which leaves `SIGTSTP` ignored in Go and breaks `Ctrl-Z` in child `vim`) and always restore terminal echo (never dump a Go stack trace on `Ctrl-\` leaving echo disabled or echo the passphrase after `Ctrl-Z` + `fg`).
