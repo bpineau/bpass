@@ -14,12 +14,13 @@ Hard constraints:
 - **Pure Go, minimal dependencies**: do not add dependencies beyond `filippo.io/age` v1.4.0 and its transitives (`filippo.io/hpke`, `golang.org/x/{crypto,sys,term}`).
 - **Public repository**: never commit personal hostnames, domains, IPs, private local paths, or infrastructure details anywhere in code, tests, docs, or commit messages.
 - **Plain ASCII punctuation**: use `-`, `'`, `"` in all repository files (no em-dashes, en-dashes, or curly quotes).
-- **Stable CLI and format**: preserve the 7-command surface (`init`, `ls`, `show`, `edit`, `rm`, `mv`, `git`) and raw-byte binary `.age` files unless explicitly asked to change them.
+- **Stable CLI and format**: preserve the CLI surface (`init`, `ls`/`list`, `show`, `edit`, `rm`, `mv`, `git`, `completion bash`) and raw-byte binary `.age` files unless explicitly asked to change them.
 
 ## Codebase Map
 
 - `main.go`: CLI dispatch, `app` dependency-injection struct, startup `hardenProcess()`, leftover temp scan.
-- `commands.go`: all 7 subcommands (`cmdInit`, `cmdLs`, `cmdShow`, `cmdEdit`, `cmdRm`, `cmdMv`, `cmdGit`).
+- `commands.go`: core subcommands (`cmdInit`, `cmdLs`, `cmdShow`, `cmdEdit`, `cmdRm`, `cmdMv`, `cmdGit`).
+- `completion.go`: `bpass completion bash` self-contained Bash 3.2/5.x completion script (zero decryption, `%q`-escaped candidates).
 - `crypto.go`: PQ-only identity generation/parsing, scrypt cap (`scryptMaxWorkFactor = 20`), `.age-recipients` parsing/matching, encrypt/decrypt, error scrubbing.
 - `paths.go`: store/identity path resolution, secret name validation, symlink/non-regular rejection (`readRegularNoFollow`), exact-case/NFC-NFD checks (`checkExactCase`), atomic writes (`writeFileAtomic`), empty-dir pruning.
 - `git.go`: `gitRun` (isolated env + `LC_ALL=C`), store-root check, in-progress/unmerged op check, `.gitattributes` guards, scoped `--literal-pathspecs` + `--only` commits, `gitPassthrough`.

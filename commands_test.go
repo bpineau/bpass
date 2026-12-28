@@ -2734,3 +2734,30 @@ printf 'updated-foo\n' > "$1"
 		t.Fatalf("show dup.age after removing duplicate = %q, want secret-one\\n", got)
 	}
 }
+
+func TestListAlias(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	te.setEditorScript(`printf 'val\n' > "$1"`)
+	te.mustRun("edit", "alpha")
+	te.mustRun("edit", "work/beta")
+
+	lsAll, _ := te.mustRun("ls")
+	listAll, _ := te.mustRun("list")
+	if listAll != lsAll || listAll != "alpha\nwork/beta\n" {
+		t.Fatalf("list = %q, ls = %q, want alpha\\nwork/beta\\n", listAll, lsAll)
+	}
+
+	lsSub, _ := te.mustRun("ls", "work")
+	listSub, _ := te.mustRun("list", "work")
+	if listSub != lsSub || listSub != "work/beta\n" {
+		t.Fatalf("list work = %q, ls work = %q, want work/beta\\n", listSub, lsSub)
+	}
+
+	lsAge, _ := te.mustRun("ls", "alpha.age")
+	listAge, _ := te.mustRun("list", "alpha.age")
+	if listAge != lsAge || listAge != "alpha\n" {
+		t.Fatalf("list alpha.age = %q, ls alpha.age = %q, want alpha\\n", listAge, lsAge)
+	}
+}

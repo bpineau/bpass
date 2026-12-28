@@ -12,17 +12,33 @@ Requires Go 1.26+, `git`, and a Unix-like OS (Linux, macOS, or BSD):
 go install github.com/bpineau/bpass@latest
 ```
 
+### Bash Completion
+
+Add to `~/.bashrc` (works on both Bash 3.2 and Bash 5.x):
+
+```sh
+eval "$(bpass completion bash)"
+```
+
+Or, if you use the `bash-completion` package, save to its completions directory:
+
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+bpass completion bash > ~/.local/share/bash-completion/completions/bpass
+```
+
 ## Commands
 
 | Command | Description |
 | --- | --- |
 | `bpass init` | Initialize a new store (`.age-recipients`, `.gitattributes`, `.git`). Creates a passphrase-encrypted PQ identity (scrypt work factor 19) if missing, or reuses an existing one without overwriting. |
-| `bpass ls [prefix]` | List secrets sorted lexicographically (skips `.`-prefixed entries, symlinks, and non-regular files). |
+| `bpass ls [prefix]` | List secrets sorted lexicographically (alias: `bpass list`; skips `.`-prefixed entries, symlinks, and non-regular files). |
 | `bpass show <name>` | Decrypt `<name>.age` and write its exact bytes to `stdout`. |
 | `bpass edit <name>` | Create or edit `<name>.age` in a RAM-backed temp file, verify recipients/concurrency/decryption, write atomically (`0600`), and commit only that path. |
 | `bpass rm <name>` | Remove a clean, tracked secret, prune empty parent directories, and commit only that removal. |
 | `bpass mv <old> <new>` | Move/rename a secret, prune empty parent directories, and commit only the move. |
 | `bpass git <args...>` | Run `git` in the store directory with `AGEDEBUG` and repo-targeting/pathspec `GIT_*` variables stripped. |
+| `bpass completion bash` | Print a self-contained Bash completion script for subcommands and secret names to `stdout`. |
 
 Secret names omit `.age`, though a trailing `.age` filename suffix is accepted when unambiguous (if both `<name>.age` and `<name>.age.age` exist, `bpass` fails closed and asks you to disambiguate). New secrets whose canonical name ends in `.age` (case-insensitive) are refused.
 

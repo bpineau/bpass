@@ -54,6 +54,13 @@ func (a *app) run(args []string) int {
 		a.printUsage(a.stdout)
 		return 0
 	}
+	if args[0] == "completion" {
+		if err := a.cmdCompletion(args[1:]); err != nil {
+			_, _ = fmt.Fprintf(a.stderr, "bpass: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 
 	scanLeftoverTempDirs(a.getenv, a.stderr)
 
@@ -61,7 +68,7 @@ func (a *app) run(args []string) int {
 	switch args[0] {
 	case "init":
 		err = a.cmdInit(args[1:])
-	case "ls":
+	case "ls", "list":
 		err = a.cmdLs(args[1:])
 	case "show":
 		err = a.cmdShow(args[1:])
@@ -93,11 +100,12 @@ func (a *app) printUsage(w io.Writer) {
 
 commands:
   init              initialize a new secret store
-  ls [prefix]       list secrets sorted lexicographically
+  ls [prefix]       list secrets sorted lexicographically (alias: list)
   show <name>       decrypt and print a secret verbatim to stdout
   edit <name>       create or edit a secret in $BPASS_EDITOR / $VISUAL / $EDITOR
   rm <name>         remove a committed secret and commit the deletion
   mv <old> <new>    move/rename a secret and commit the change
   git <args...>     run git in the secret store directory
+  completion bash   print bash completion script to stdout
 `)
 }
