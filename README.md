@@ -24,6 +24,8 @@ go install github.com/bpineau/bpass@latest
 | `bpass mv <old> <new>` | Move/rename a secret, prune empty parent directories, and commit only the move. |
 | `bpass git <args...>` | Run `git` in the store directory with `AGEDEBUG` and repo-targeting/pathspec `GIT_*` variables stripped. |
 
+Secret names omit `.age`, though a trailing `.age` filename suffix is accepted when unambiguous (if both `<name>.age` and `<name>.age.age` exist, `bpass` fails closed and asks you to disambiguate). New secrets whose canonical name ends in `.age` (case-insensitive) are refused.
+
 ## Environment Variables
 
 - **Store directory** (first set wins; `~/.password-store` is never probed):
@@ -31,7 +33,7 @@ go install github.com/bpineau/bpass@latest
 - **Identity file** (binary `age` scrypt-encrypted file, mode `0600`):
   `BPASS_IDENTITY_FILE` -> `$XDG_CONFIG_HOME/gopass/age/identities` (default `~/.config/gopass/age/identities`).
 - **Editor**: `BPASS_EDITOR` -> `VISUAL` -> `EDITOR` -> `vi` (POSIX shell-word quoting, no `/bin/sh -c`; expand `$HOME` in your shell rather than embedding literal `~`).
-- **Temp directory**: Linux requires `/dev/shm` (`tmpfs`); other OSes require `BPASS_TMPDIR` (fail closed otherwise). Non-`tmpfs` `BPASS_TMPDIR` warns on `stderr` and best-effort zero-fills temp files before removal.
+- **Temp directory**: Linux requires `/dev/shm` (`tmpfs`); other OSes require `BPASS_TMPDIR` (fail closed otherwise; on macOS with FileVault, add `export BPASS_TMPDIR="$TMPDIR"` to your shell profile so leftover recovery warnings also work). Non-`tmpfs` `BPASS_TMPDIR` warns on `stderr` and best-effort zero-fills temp files before removal.
 
 ## Editor and Signals
 

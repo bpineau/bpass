@@ -374,3 +374,151 @@ func TestResolveSecretPathCaseCollisionCrossPlatform(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveSecretArg(t *testing.T) {
+	t.Parallel()
+
+	type caseSpec struct {
+		name      string
+		setup     func(t *testing.T, root string)
+		arg       string
+		wantCanon string
+		wantRel   string
+		wantErr   string
+	}
+
+	writeFile := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("ct"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []caseSpec{
+		{
+			name:      "reserved stripped name keeps existing double-age accessible (config)",
+			setup:     func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "config.age.age")) },
+			arg:       "config.age",
+			wantCanon: "config.age",
+			wantRel:   "config.age.age",
+		},
+		{
+			name:      "reserved short VCS stripped name keeps existing double-age accessible (git~1)",
+			setup:     func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "git~1.age.age")) },
+			arg:       "git~1.age",
+			wantCanon: "git~1.age",
+			wantRel:   "git~1.age.age",
+		},
+		{
+			name:      "trailing dot stripped name keeps existing double-age accessible (foo..age)",
+			setup:     func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "foo..age.age")) },
+			arg:       "foo..age",
+			wantCanon: "foo..age",
+			wantRel:   "foo..age.age",
+		},
+		{
+			name: "case-colliding sibling keeps existing double-age accessible (Foo.age + foo.age.age)",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, filepath.Join(root, "Foo.age"))
+				writeFile(t, filepath.Join(root, "foo.age.age"))
+			},
+			arg:       "foo.age",
+			wantCanon: "foo.age",
+			wantRel:   "foo.age.age",
+		},
+		{
+			name: "directory foo.age/ keeps existing foo.age.age accessible",
+			setup: func(t *testing.T, root string) {
+				if err := os.MkdirAll(filepath.Join(root, "foo.age"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(root, "foo.age.age"))
+			},
+			arg:       "foo.age",
+			wantCanon: "foo.age",
+			wantRel:   "foo.age.age",
+		},
+		{
+			name: "both exist: plain foo resolves to foo.age",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, filepath.Join(root, "foo.age"))
+				writeFile(t, filepath.Join(root, "foo.age.age"))
+			},
+			arg:       "foo",
+			wantCanon: "foo",
+			wantRel:   "foo.age",
+		},
+		{
+			name: "both exist: foo.age fails closed with both disambiguation hints",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, filepath.Join(root, "foo.age"))
+				writeFile(t, filepath.Join(root, "foo.age.age"))
+			},
+			arg:     "foo.age",
+			wantErr: `both foo.age and foo.age.age exist; use "foo" or "foo.age.age"`,
+		},
+		{
+			name: "both exist: foo.age.age resolves to foo.age.age",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, filepath.Join(root, "foo.age"))
+				writeFile(t, filepath.Join(root, "foo.age.age"))
+			},
+			arg:       "foo.age.age",
+			wantCanon: "foo.age",
+			wantRel:   "foo.age.age",
+		},
+		{
+			name: "both exist in subdir: dir/foo.age fails closed with subdir hints",
+			setup: func(t *testing.T, root string) {
+				writeFile(t, filepath.Join(root, "dir", "foo.age"))
+				writeFile(t, filepath.Join(root, "dir", "foo.age.age"))
+			},
+			arg:     "dir/foo.age",
+			wantErr: `both dir/foo.age and dir/foo.age.age exist; use "dir/foo" or "dir/foo.age.age"`,
+		},
+		{
+			name:      "existing uppercase .AGE secret remains accessible via foo.AGE",
+			setup:     func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "foo.AGE.age")) },
+			arg:       "foo.AGE",
+			wantCanon: "foo.AGE",
+			wantRel:   "foo.AGE.age",
+		},
+		{
+			name:      "existing bar.age accessed via bar.age resolves to bar",
+			setup:     func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "bar.age")) },
+			arg:       "bar.age",
+			wantCanon: "bar",
+			wantRel:   "bar.age",
+		},
+		{
+			name:      "nonexistent new.age resolves to new",
+			setup:     func(*testing.T, string) {},
+			arg:       "new.age",
+			wantCanon: "new",
+			wantRel:   "new.age",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tc.setup(t, root)
+			canon, _, rel, err := resolveSecretArg(root, tc.arg)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("resolveSecretArg(%q) err = %v, want substring %q", tc.arg, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveSecretArg(%q) unexpected error: %v", tc.arg, err)
+			}
+			if canon != tc.wantCanon || rel != tc.wantRel {
+				t.Fatalf("resolveSecretArg(%q) = (%q, %q), want (%q, %q)", tc.arg, canon, rel, tc.wantCanon, tc.wantRel)
+			}
+		})
+	}
+}

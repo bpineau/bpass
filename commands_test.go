@@ -2536,3 +2536,201 @@ func TestShellQuoteAndScopedAttrFixHint(t *testing.T) {
 		t.Fatalf("must not double-quote secret path with shell expansion risk: %q", stderr)
 	}
 }
+
+func TestAgeSuffixUXAndGuards(t *testing.T) {
+	te := newTestEnv(t)
+	te.mustRun("init")
+
+	// 1. Create "foo", then edit via "foo.age": editor must receive existing plaintext,
+	// commit must update "foo.age", and no "foo.age.age" may be created.
+	te.setEditorScript(`printf 'initial-foo\n' > "$1"`)
+	te.mustRun("edit", "foo")
+
+	te.setEditorScript(`
+cur=$(cat "$1")
+if [ "$cur" != "initial-foo" ]; then
+  echo "unexpected initial content: $cur" >&2
+  exit 1
+fi
+printf 'updated-foo\n' > "$1"
+`)
+	_, stderr := te.mustRun("edit", "foo.age")
+	if !strings.Contains(stderr, "saved foo (") {
+		t.Fatalf("expected canonical save message for foo, got: %q", stderr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "foo.age.age")); !os.IsNotExist(statErr) {
+		t.Fatalf("foo.age.age must not be created, statErr=%v", statErr)
+	}
+	if got, _ := te.mustRun("show", "foo"); got != "updated-foo\n" {
+		t.Fatalf("show foo = %q, want updated-foo\\n", got)
+	}
+	if got, _ := te.mustRun("show", "foo.age"); got != "updated-foo\n" {
+		t.Fatalf("show foo.age = %q, want updated-foo\\n", got)
+	}
+	if got, _ := te.mustRun("ls", "foo.age"); got != "foo\n" {
+		t.Fatalf("ls foo.age = %q, want foo\\n", got)
+	}
+
+	// 2. "edit new.age" creates "new.age" (not "new.age.age").
+	te.setEditorScript(`printf 'brand-new\n' > "$1"`)
+	_, stderr = te.mustRun("edit", "new.age")
+	if !strings.Contains(stderr, "saved new (") {
+		t.Fatalf("expected canonical save message for new, got: %q", stderr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "new.age")); statErr != nil {
+		t.Fatalf("expected new.age to exist: %v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "new.age.age")); !os.IsNotExist(statErr) {
+		t.Fatalf("new.age.age must not exist, statErr=%v", statErr)
+	}
+
+	// 3. "edit new.age.age" and "edit new.AGE" are refused BEFORE prepareEditor and passphrase prompt.
+	for _, bad := range []string{"fresh.age.age", "fresh.AGE"} {
+		var outBuf, errBuf bytes.Buffer
+		promptCalled := false
+		a := &app{
+			stdin:  strings.NewReader(""),
+			stdout: &outBuf,
+			stderr: &errBuf,
+			getenv: mapGetenv(map[string]string{
+				"HOME":                te.env["HOME"],
+				"BPASS_STORE_DIR":     te.storeDir,
+				"BPASS_IDENTITY_FILE": te.idFile,
+				"BPASS_TMPDIR":        te.tmpDir,
+				"BPASS_EDITOR":        "nonexistent-editor-should-not-be-probed",
+			}),
+			isTerminal: func() bool { return true },
+			prompter: func(string) ([]byte, error) {
+				promptCalled = true
+				return []byte(te.pass), nil
+			},
+			scryptWork: 10,
+		}
+		code := a.run([]string{"edit", bad})
+		if code == 0 {
+			t.Fatalf("edit %q unexpectedly succeeded", bad)
+		}
+		if promptCalled {
+			t.Fatalf("edit %q prompted for passphrase before refusing .age suffix", bad)
+		}
+		if !strings.Contains(errBuf.String(), `must not end with ".age"`) {
+			t.Fatalf("edit %q stderr = %q, want .age refusal", bad, errBuf.String())
+		}
+	}
+
+	// 4. mv and rm with .age suffix.
+	if code, _, mvErr := te.run("mv", "foo", "foo.age"); code == 0 || !strings.Contains(mvErr, "identical") {
+		t.Fatalf("mv foo foo.age = (%d, %q), want identical error", code, mvErr)
+	}
+	for _, badDest := range []string{"dest.age.age", "dest.AGE"} {
+		if code, _, mvErr := te.run("mv", "foo", badDest); code == 0 || !strings.Contains(mvErr, `must not end with ".age"`) {
+			t.Fatalf("mv foo %q = (%d, %q), want .age refusal", badDest, code, mvErr)
+		}
+	}
+	te.mustRun("mv", "foo.age", "moved.age")
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "moved.age")); statErr != nil {
+		t.Fatalf("expected moved.age to exist: %v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "foo.age")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected foo.age to be gone: %v", statErr)
+	}
+	te.mustRun("rm", "moved.age")
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "moved.age")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected moved.age to be removed: %v", statErr)
+	}
+
+	// 5. Existing legacy *.age.age and *.AGE.age remain readable, editable, and repairable via mv.
+	// Use distinct basenames so case-insensitive filesystems (macOS APFS) do not alias them.
+	seedCT, err := os.ReadFile(filepath.Join(te.storeDir, "new.age"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"legacy.age.age", "upper.AGE.age"} {
+		if err = os.WriteFile(filepath.Join(te.storeDir, rel), seedCT, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = gitCommitPaths(te.storeDir, "Seed legacy double-age files", []string{"legacy.age.age", "upper.AGE.age"}, []string{"legacy.age.age", "upper.AGE.age"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := te.mustRun("show", "legacy.age"); got != "brand-new\n" {
+		t.Fatalf("show legacy.age = %q, want brand-new\\n", got)
+	}
+	if got, _ := te.mustRun("show", "upper.AGE"); got != "brand-new\n" {
+		t.Fatalf("show upper.AGE = %q, want brand-new\\n", got)
+	}
+	te.setEditorScript(`printf 'edited-upper\n' > "$1"`)
+	te.mustRun("edit", "upper.AGE")
+	if got, _ := te.mustRun("show", "upper.AGE"); got != "edited-upper\n" {
+		t.Fatalf("show upper.AGE after edit = %q, want edited-upper\\n", got)
+	}
+	te.mustRun("mv", "legacy.age", "legacy")
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "legacy.age")); statErr != nil {
+		t.Fatalf("expected repaired legacy.age to exist: %v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "legacy.age.age")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected legacy.age.age to be gone after mv: %v", statErr)
+	}
+
+	// 6. Ambiguous pair (both dup.age and dup.age.age exist): edit/rm/mv/show on "dup.age"
+	// fail closed without modifying disk or git, while "dup" and "dup.age.age" disambiguate.
+	te.setEditorScript(`printf 'secret-one\n' > "$1"`)
+	te.mustRun("edit", "dup")
+	dupOneCT, err := os.ReadFile(filepath.Join(te.storeDir, "dup.age"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(te.storeDir, "dup.age.age"), seedCT, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = gitCommitPaths(te.storeDir, "Seed ambiguous dup.age.age", []string{"dup.age.age"}, []string{"dup.age.age"}); err != nil {
+		t.Fatal(err)
+	}
+	headBefore, _, err := gitRun(te.storeDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cmd := range [][]string{
+		{"show", "dup.age"},
+		{"edit", "dup.age"},
+		{"rm", "dup.age"},
+		{"mv", "dup.age", "other"},
+		{"mv", "new", "dup.age"},
+	} {
+		code, _, cmdErr := te.run(cmd...)
+		if code == 0 || !strings.Contains(cmdErr, `both dup.age and dup.age.age exist; use "dup" or "dup.age.age"`) {
+			t.Fatalf("bpass %v = (%d, %q), want ambiguity error with both hints", cmd, code, cmdErr)
+		}
+	}
+
+	// Verify nothing changed on disk or in git.
+	headAfter, _, err := gitRun(te.storeDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headBefore != headAfter {
+		t.Fatalf("ambiguous commands modified HEAD: %s -> %s", strings.TrimSpace(headBefore), strings.TrimSpace(headAfter))
+	}
+	if curOne, readErr := os.ReadFile(filepath.Join(te.storeDir, "dup.age")); readErr != nil || !bytes.Equal(curOne, dupOneCT) {
+		t.Fatalf("dup.age changed during ambiguous commands: err=%v", readErr)
+	}
+	if curTwo, readErr := os.ReadFile(filepath.Join(te.storeDir, "dup.age.age")); readErr != nil || !bytes.Equal(curTwo, seedCT) {
+		t.Fatalf("dup.age.age changed during ambiguous commands: err=%v", readErr)
+	}
+
+	// Disambiguating with "dup" and "dup.age.age" works cleanly.
+	if got, _ := te.mustRun("show", "dup"); got != "secret-one\n" {
+		t.Fatalf("show dup = %q, want secret-one\\n", got)
+	}
+	if got, _ := te.mustRun("show", "dup.age.age"); got != "brand-new\n" {
+		t.Fatalf("show dup.age.age = %q, want brand-new\\n", got)
+	}
+	te.mustRun("rm", "dup.age.age")
+	if _, statErr := os.Lstat(filepath.Join(te.storeDir, "dup.age.age")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected dup.age.age to be removed: %v", statErr)
+	}
+	if got, _ := te.mustRun("show", "dup.age"); got != "secret-one\n" {
+		t.Fatalf("show dup.age after removing duplicate = %q, want secret-one\\n", got)
+	}
+}

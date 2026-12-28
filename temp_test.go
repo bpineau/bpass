@@ -16,8 +16,9 @@ import (
 func TestResolveTempBase(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" {
-		if _, _, err := resolveTempBase(mapGetenv(nil)); err == nil || !strings.Contains(err.Error(), "BPASS_TMPDIR") {
-			t.Fatalf("expected fail-closed error mentioning BPASS_TMPDIR on %s, got: %v", runtime.GOOS, err)
+		_, _, err := resolveTempBase(mapGetenv(nil))
+		if err == nil || !strings.Contains(err.Error(), "BPASS_TMPDIR") || !strings.Contains(err.Error(), `export BPASS_TMPDIR="$TMPDIR"`) {
+			t.Fatalf("expected fail-closed error mentioning BPASS_TMPDIR and macOS export hint on %s, got: %v", runtime.GOOS, err)
 		}
 	} else if isTmpfs("/dev/shm") {
 		base, ramBacked, err := resolveTempBase(mapGetenv(nil))

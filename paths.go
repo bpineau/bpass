@@ -250,6 +250,39 @@ func resolveSecretPath(storeDir, name string) (string, string, error) {
 	return target, relPath, nil
 }
 
+func hasAgeSuffixFold(name string) bool {
+	return len(name) >= 4 && strings.EqualFold(name[len(name)-4:], ".age")
+}
+
+// resolveSecretArg resolves a CLI secret argument, allowing a trailing ".age"
+// filename suffix when unambiguous while keeping any pre-existing "<arg>.age"
+// secret accessible.
+func resolveSecretArg(storeDir, arg string) (string, string, string, error) {
+	abs, rel, err := resolveSecretPath(storeDir, arg)
+	stripped, ok := strings.CutSuffix(arg, ".age")
+	if err != nil || !ok {
+		return arg, abs, rel, err
+	}
+
+	_, statErr := os.Lstat(abs)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return "", "", "", statErr
+	}
+
+	sAbs, sRel, sErr := resolveSecretPath(storeDir, stripped)
+	if statErr == nil {
+		if sErr == nil {
+			if _, sStatErr := os.Lstat(sAbs); sStatErr == nil {
+				return "", "", "", fmt.Errorf("ambiguous secret name %q: both %s and %s exist; use %q or %q", arg, sRel, rel, stripped, rel)
+			} else if !errors.Is(sStatErr, os.ErrNotExist) {
+				return "", "", "", sStatErr
+			}
+		}
+		return arg, abs, rel, nil
+	}
+	return stripped, sAbs, sRel, sErr
+}
+
 func checkNoCaseCollision(parentDir, wantName string) error {
 	entries, err := os.ReadDir(parentDir)
 	if err != nil {

@@ -198,8 +198,9 @@ func (a *app) cmdLs(args []string) error {
 		if relErr != nil {
 			return relErr
 		}
-		name := strings.TrimSuffix(filepath.ToSlash(rel), ".age")
-		if prefix == "" || name == prefix || strings.HasPrefix(name, prefix+"/") {
+		relSlash := filepath.ToSlash(rel)
+		name := strings.TrimSuffix(relSlash, ".age")
+		if prefix == "" || name == prefix || relSlash == prefix || strings.HasPrefix(name, prefix+"/") {
 			names = append(names, name)
 		}
 		return nil
@@ -229,14 +230,14 @@ func (a *app) cmdShow(args []string) error {
 	if err != nil {
 		return err
 	}
-	absPath, _, err := resolveSecretPath(root, args[0])
+	name, absPath, _, err := resolveSecretArg(root, args[0])
 	if err != nil {
 		return err
 	}
 	ct, err := readRegularNoFollow(absPath, maxCiphertextSize, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("secret %q not found", args[0])
+			return fmt.Errorf("secret %q not found", name)
 		}
 		return err
 	}
@@ -258,11 +259,24 @@ func (a *app) cmdShow(args []string) error {
 	return err
 }
 
+func checkCreateNameAllowed(name, absPath string) error {
+	if !hasAgeSuffixFold(name) {
+		return nil
+	}
+	_, err := os.Lstat(absPath)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("refusing to create secret %q: secret names must not end with \".age\" (omit the extension)", name)
+	}
+	return err
+}
+
 func (a *app) cmdEdit(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: bpass edit <name>")
 	}
-	name := args[0]
 	if !a.isTerminal() {
 		return errors.New("edit requires a terminal")
 	}
@@ -278,8 +292,11 @@ func (a *app) cmdEdit(args []string) error {
 	if err != nil {
 		return err
 	}
-	absPath, relPath, err := resolveSecretPath(root, name)
+	name, absPath, relPath, err := resolveSecretArg(root, args[0])
 	if err != nil {
+		return err
+	}
+	if err = checkCreateNameAllowed(name, absPath); err != nil {
 		return err
 	}
 	if err = checkNoSubdirRecipients(root, name); err != nil {
@@ -343,6 +360,9 @@ func (a *app) cmdEdit(args []string) error {
 	case !errors.Is(err, os.ErrNotExist):
 		return err
 	default:
+		if err = checkCreateNameAllowed(name, absPath); err != nil {
+			return err
+		}
 		origCT = nil
 	}
 
@@ -494,7 +514,6 @@ func (a *app) cmdRm(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: bpass rm <name>")
 	}
-	name := args[0]
 	root, err := a.openStore()
 	if err != nil {
 		return err
@@ -502,7 +521,7 @@ func (a *app) cmdRm(args []string) error {
 	if err = checkStoreGitRoot(root); err != nil {
 		return err
 	}
-	absPath, relPath, err := resolveSecretPath(root, name)
+	name, absPath, relPath, err := resolveSecretArg(root, args[0])
 	if err != nil {
 		return err
 	}
@@ -559,10 +578,6 @@ func (a *app) cmdMv(args []string) error {
 	if len(args) != 2 {
 		return errors.New("usage: bpass mv <old> <new>")
 	}
-	oldName, newName := args[0], args[1]
-	if oldName == newName {
-		return errors.New("source and destination secret names are identical")
-	}
 	root, err := a.openStore()
 	if err != nil {
 		return err
@@ -570,13 +585,19 @@ func (a *app) cmdMv(args []string) error {
 	if err = checkStoreGitRoot(root); err != nil {
 		return err
 	}
-	oldAbs, oldRel, err := resolveSecretPath(root, oldName)
+	oldName, oldAbs, oldRel, err := resolveSecretArg(root, args[0])
 	if err != nil {
 		return err
 	}
-	newAbs, newRel, err := resolveSecretPath(root, newName)
+	newName, newAbs, newRel, err := resolveSecretArg(root, args[1])
 	if err != nil {
 		return err
+	}
+	if oldName == newName {
+		return errors.New("source and destination secret names are identical")
+	}
+	if hasAgeSuffixFold(newName) {
+		return fmt.Errorf("refusing to move to %q: secret names must not end with \".age\" (omit the extension)", newName)
 	}
 	if err = checkNoSubdirRecipients(root, oldName); err != nil {
 		return err

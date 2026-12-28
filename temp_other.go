@@ -18,5 +18,5 @@ func isTmpfs(string) bool {
 }
 
 func defaultTempBase() (string, bool, error) {
-	return "", false, errors.New("no verified tmpfs available on this OS; set BPASS_TMPDIR to override")
+	return "", false, errors.New(`no verified tmpfs available on this OS; set BPASS_TMPDIR to a private directory (on macOS with FileVault: export BPASS_TMPDIR="$TMPDIR" in your shell profile)`)
 }
