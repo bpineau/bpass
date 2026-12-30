@@ -38,6 +38,7 @@ vuln:
 test:
 	@if [ -z "$$BPASS_TEST_AGE_BIN" ] && ! command -v age >/dev/null 2>&1; then echo "note: age not found (TestInteropAgeV140 and TestGoldenCrossToolInterop will skip; set BPASS_TEST_AGE_BIN to run)" >&2; fi
 	@if [ -z "$$BPASS_TEST_GOPASS_BIN" ] && ! command -v gopass >/dev/null 2>&1; then echo "note: gopass not found (TestInteropGopass and TestGoldenCrossToolInterop will skip; set BPASS_TEST_GOPASS_BIN to run)" >&2; fi
-	go test -race -timeout 5m ./...
+	@# Exclude scrypt from -race: pure single-goroutine CPU/memory work (~6-8x slower and heavy TSan shadow RSS under -race).
+	go test -race -gcflags=golang.org/x/crypto/scrypt=-race=false -timeout 5m ./...
 
 check: fmt ascii mod vet lint vuln test build-check

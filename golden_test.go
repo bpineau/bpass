@@ -331,7 +331,7 @@ func TestGoldenFrozenIdentitiesCLI(t *testing.T) {
 	t.Parallel()
 
 	// Each subtest exercises an unmodified frozen identity file (scrypt wf=19 / wf=18 / multi-key)
-	// directly through the real CLI show/edit paths in parallel (~8-12s wall-clock under -race).
+	// directly through the real CLI show/edit paths in parallel (~2-3s wall-clock under make test).
 	t.Run("bpass_wf19", func(t *testing.T) {
 		t.Parallel()
 		te := copyGoldenEnv(t, "store", "identities-bpass-wf19.age")

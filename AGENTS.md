@@ -82,7 +82,7 @@ Run `make check` before every commit. It enforces:
 - `make vet`: `go vet ./...` across `darwin`, `linux`, `freebsd`, and `openbsd`.
 - `make lint`: `golangci-lint run ./...` (`darwin` + `linux`, configured via `.golangci.yml` with `govet` `enable-all` including strict `shadow`, `unusedwrite`, `nilness`, plus `modernize`, `staticcheck`, `errorlint`, `gocritic`, `predeclared`, `unparam`, `ineffassign`, etc.), standalone `staticcheck ./...` (`darwin` + `linux`), and `gopls check -severity=hint *.go` (must produce zero diagnostics).
 - `make vuln`: `govulncheck ./...`.
-- `make test`: `go test -race -timeout 5m ./...`.
+- `make test`: `go test -race -gcflags=golang.org/x/crypto/scrypt=-race=false -timeout 5m ./...`.
 - `make build-check`: `darwin/arm64` and `linux/amd64` cross-builds (without leaving build artifacts in the working tree).
 
 GitHub Actions (`.github/workflows/ci.yml`) runs these same checks on pull requests and pushes to `master`, plus the full `-race` test suite with live `age` v1.4.0 and `gopass` interop, hostile Git config tests, and `-test.cpu 1` signal tests on both `ubuntu-latest` and `macos-latest`.

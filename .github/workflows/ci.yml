@@ -82,7 +82,7 @@ jobs:
         run: |
           tmp=$(mktemp)
           trap 'rm -f "$tmp"' EXIT
-          go test -race -count=1 -timeout 5m -v -run '^TestInterop|^TestGoldenCrossToolInterop' ./... | tee "$tmp"
+          go test -race -gcflags=golang.org/x/crypto/scrypt=-race=false -count=1 -timeout 5m -v -run '^TestInterop|^TestGoldenCrossToolInterop' ./... | tee "$tmp"
           grep -q '^--- PASS: TestInteropAgeV140 ' "$tmp"
           grep -q '^--- PASS: TestInteropGopass ' "$tmp"
           grep -q '^[[:space:]]*--- PASS: TestGoldenCrossToolInterop/age_v140 ' "$tmp"
